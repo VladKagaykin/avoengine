@@ -1722,45 +1722,97 @@ fn prepare_dynamic_triangles_for_raycast() -> Vec<render_triangle> {
     out
 }
 
+fn ray_sphere_t(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> Option<f32> {
+    let m = sub(o, c);
+    let a = dot(d, d);
+    if a < 1e-12 { return None; }
+    let b = dot(m, d);
+    let cc = dot(m, m) - r * r;
+    let disc = b * b - a * cc;
+    if disc < 0.0 { return None; }
+    let s = disc.sqrt();
+    let t0 = (-b - s) / a;
+    if t0 > 1e-4 { return Some(t0); }
+    let t1 = (-b + s) / a;
+    if t1 > 1e-4 { Some(t1) } else { None }
+}
+
 pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3], [f32; 3])> {
-    let triangles = prepare_dynamic_triangles_for_raycast();
+    let mut queue = Draw_queue.lock().unwrap();
+    let mut buf   = DYNAMIC_TRIS.lock().unwrap();
+    let tick = tick_system::Get_current_tick();
+    let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
 
     let mut best_t: f32 = f32::INFINITY;
     let mut best_hit: Option<([f32; 3], [f32; 3])> = None;
 
-    for tri in &triangles {
-        let p0 = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
-        let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
-        let p2 = [tri.vertices[6], tri.vertices[7], tri.vertices[8]];
+    for obj in queue.iter_mut() {
+        obj.update_animations(tick, tick_ms);
 
-        let e1 = sub(p1, p0);
-        let e2 = sub(p2, p0);
-        let h = cross(dir, e2);
-        let a = dot(e1, h);
-        if a.abs() < 1e-8 { continue; }
-        let f = 1.0 / a;
-        let s = sub(origin, p0);
-        let u = f * dot(s, h);
-        if !(0.0..=1.0).contains(&u) { continue; }
-        let q = cross(s, e1);
-        let v = f * dot(dir, q);
-        if v < 0.0 || u + v > 1.0 { continue; }
-        let t = f * dot(e2, q);
-        if t > 1e-4 && t < best_t {
-            best_t = t;
-            let nrm = cross(e1, e2);
-            let len = (nrm[0]*nrm[0] + nrm[1]*nrm[1] + nrm[2]*nrm[2]).sqrt();
-            let normal = if len > 1e-8 {
-                [nrm[0]/len, nrm[1]/len, nrm[2]/len]
-            } else {
-                [0.0, 1.0, 0.0]
-            };
-            let hp = [
-                origin[0] + dir[0]*t,
-                origin[1] + dir[1]*t,
-                origin[2] + dir[2]*t,
-            ];
-            best_hit = Some((hp, normal));
+        let (wc, radius, offset, count) = match obj.baked.as_ref() {
+            Some(b) => (
+                [
+                    b.sphere_center_local[0] + obj.x,
+                    b.sphere_center_local[1] + obj.y,
+                    b.sphere_center_local[2] + obj.z,
+                ],
+                b.sphere_radius,
+                b.buffer_offset,
+                b.tri_count,
+            ),
+            None => continue,
+        };
+
+        let hit_t = match ray_sphere_t(origin, dir, wc, radius) {
+            Some(t) => t,
+            None => continue,
+        };
+        if hit_t >= best_t { continue; }
+
+        let sig = compute_signature(obj);
+        let needs = object_is_animated(obj) || sig != obj.last_signature;
+        if needs {
+            transform_object_into_buffer(obj, &mut buf, tick, tick_ms);
+            obj.last_signature = sig;
+            if let Some(b) = &mut obj.baked {
+                b.last_rgba = obj.RGBA_color;
+            }
+        }
+
+        for tri in &buf[offset..offset + count] {
+            let p0 = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
+            let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
+            let p2 = [tri.vertices[6], tri.vertices[7], tri.vertices[8]];
+
+            let e1 = sub(p1, p0);
+            let e2 = sub(p2, p0);
+            let h = cross(dir, e2);
+            let a = dot(e1, h);
+            if a.abs() < 1e-8 { continue; }
+            let f = 1.0 / a;
+            let s = sub(origin, p0);
+            let u = f * dot(s, h);
+            if !(0.0..=1.0).contains(&u) { continue; }
+            let q = cross(s, e1);
+            let v = f * dot(dir, q);
+            if v < 0.0 || u + v > 1.0 { continue; }
+            let t = f * dot(e2, q);
+            if t > 1e-4 && t < best_t {
+                best_t = t;
+                let nrm = cross(e1, e2);
+                let len = (nrm[0]*nrm[0] + nrm[1]*nrm[1] + nrm[2]*nrm[2]).sqrt();
+                let normal = if len > 1e-8 {
+                    [nrm[0]/len, nrm[1]/len, nrm[2]/len]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let hp = [
+                    origin[0] + dir[0]*t,
+                    origin[1] + dir[1]*t,
+                    origin[2] + dir[2]*t,
+                ];
+                best_hit = Some((hp, normal));
+            }
         }
     }
 
