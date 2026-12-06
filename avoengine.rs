@@ -80,7 +80,7 @@ pub struct Light_components {
 }
 
 pub static Pseudo_light_map: Mutex<Vec<Draw_components>> = Mutex::new(Vec::new());
-// pub static Light_queue: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
+pub static Light_queue: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
 pub static Static_light: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
 
 //структура пискеля, выводимого на экран
