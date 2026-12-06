@@ -66,24 +66,22 @@ pub struct Draw_components {
 // незапечённая сцена(без флага, запекать будет пользователь)
 pub static Static_scene: Mutex<Vec<Draw_components>> = Mutex::new(Vec::new());
 
-// сначала разобраться с статикой, потом динамику(в том числе и физику), потом свет 
-// потом оставлю это на видеокарту, сейчас лютый, но рабочий, безтеневой колхоз
-// #[derive(Clone)]
-// pub struct Light_components {
-//     pub light_x: f32,
-//     pub light_y: f32,
-//     pub light_z: f32,
-//     pub light_RGB_color: [u8; 3],
-//     pub light_distance: f32,
-//     pub light_cone_angle: f32,
-//     pub light_pitch: f32,
-//     pub light_yaw: f32,
-//     pub light_special_name: String,
-// }
+#[derive(Clone)]
+pub struct Light_components {
+    pub light_x: f32,
+    pub light_y: f32,
+    pub light_z: f32,
+    pub light_RGB_color: [u8; 3],
+    pub light_power: f32,
+    pub light_cone_angle: f32,
+    pub light_pitch: f32,
+    pub light_yaw: f32,
+    pub light_special_name: String,
+}
 
 pub static Pseudo_light_map: Mutex<Vec<Draw_components>> = Mutex::new(Vec::new());
 // pub static Light_queue: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
-// pub static Static_light: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
+pub static Static_light: Mutex<Vec<Light_components>> = Mutex::new(Vec::new());
 
 //структура пискеля, выводимого на экран
 #[derive(Clone)]
