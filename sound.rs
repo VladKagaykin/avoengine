@@ -206,45 +206,34 @@ pub fn Play_sound() {
         Some(m) => m,
         None => return,
     };
-
     let (cx, cy, cz, cyaw, cpitch, croll) = {
         let c = Camera.lock().unwrap();
-        (
-            c.camera_x, c.camera_y, c.camera_z,
-            c.camera_yaw, c.camera_pitch, c.camera_roll,
-        )
+        (c.camera_x, c.camera_y, c.camera_z,
+         c.camera_yaw, c.camera_pitch, c.camera_roll)
     };
-
-    let yaw_rad   = cyaw.to_radians();
+    let yaw_rad = cyaw.to_radians();
     let pitch_rad = cpitch.to_radians();
-    let roll_rad  = croll.to_radians();
-
+    let roll_rad = croll.to_radians();
     let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32;
-
     let mut handles = SOUND_HANDLES.lock().unwrap();
     let mut sounds = Sounds.lock().unwrap();
 
-    let mut active: Vec<String> = Vec::new();
+    let mut finished_indices: Vec<usize> = Vec::new();
 
-    for sound in sounds.iter_mut() {
+    for (idx, sound) in sounds.iter_mut().enumerate() {
         let name = sound.special_name.clone();
-        active.push(name.clone());
-
         let prop_volume = sound.properties.get("volume")
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(1.0)
             .clamp(0.0, 1.0);
-
         let cam_pos = [cx, cy, cz];
         let src_pos = [sound.x, sound.y, sound.z];
-
         let distance = {
             let dx = src_pos[0] - cam_pos[0];
             let dy = src_pos[1] - cam_pos[1];
             let dz = src_pos[2] - cam_pos[2];
             (dx * dx + dy * dy + dz * dz).sqrt()
         };
-
         let soundproof = compute_soundproofing(src_pos, cam_pos);
         let attenuation = compute_distance_attenuation(distance);
         let final_volume = prop_volume * soundproof * attenuation;
@@ -254,9 +243,10 @@ pub fn Play_sound() {
             handles.remove(&name);
         }
 
+        let mut finished = false;
         if let Some(h) = handles.get(&name) {
             if h.finished() {
-                handles.remove(&name);
+                finished = true;
             } else {
                 h.set_volume(final_volume);
                 h.set_panning(pan);
@@ -267,20 +257,21 @@ pub fn Play_sound() {
                     let h = mixer.play(snd);
                     h.set_volume(final_volume);
                     h.set_panning(pan);
-                    handles.insert(name, h);
+                    handles.insert(name.clone(), h);
                 }
                 Err(e) => eprintln!("[Sound] Failed to load {}: {:?}", sound.path, e),
             }
         }
 
+        if finished {
+            handles.remove(&name);
+            finished_indices.push(idx);
+        }
+
         sound.time += tick_ms as i128;
     }
 
-    handles.retain(|k, h| {
-        if h.finished() {
-            false
-        } else {
-            active.contains(k)
-        }
-    });
+    for idx in finished_indices.into_iter().rev() {
+        sounds.remove(idx);
+    }
 }
