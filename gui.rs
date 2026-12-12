@@ -50,9 +50,42 @@ pub static GUI_SCENE: Mutex<Vec<GuiElement>> = Mutex::new(Vec::new());
 static TEXTURES: LazyLock<Mutex<HashMap<String, egui::TextureHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static DEFAULT_FONT_PATH: Mutex<Option<String>> = Mutex::new(None);
+static FONT_APPLIED: Mutex<bool> = Mutex::new(false);
+
 thread_local! {
     static EGUI: std::cell::RefCell<Option<egui_sdl2::EguiCanvas>> =
         std::cell::RefCell::new(None);
+}
+
+pub fn Set_default_font(path: &str) {
+    *DEFAULT_FONT_PATH.lock().unwrap() = Some(path.to_string());
+}
+
+fn ensure_fonts(ctx: &egui::Context) {
+    let mut applied = FONT_APPLIED.lock().unwrap();
+    if *applied {
+        return;
+    }
+    if let Some(path) = DEFAULT_FONT_PATH.lock().unwrap().clone() {
+        let data = std::fs::read(&path).expect("Failed to load default gui font");
+        let mut fonts = egui::FontDefinitions::default();
+        fonts
+            .font_data
+            .insert("default".to_owned(), egui::FontData::from_owned(data).into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "default".to_owned());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "default".to_owned());
+        ctx.set_fonts(fonts);
+    }
+    *applied = true;
 }
 
 pub fn Init_gui(canvas: &Canvas<Window>) {
@@ -77,6 +110,8 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
         let (w, h) = canvas.window().size();
 
         egui.run(|ctx| {
+            ensure_fonts(ctx);
+
             ctx.input_mut(|input| {
                 input.raw.screen_rect = Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -101,7 +136,8 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         let text_color = egui::Color32::from_rgba_unmultiplied(
                             color[0], color[1], color[2], color[3],
                         );
-                        let font_id = egui::FontId::new(*size, font_family(font));
+                        let px_size = size * h as f32;
+                        let font_id = egui::FontId::new(px_size, font_family(font));
                         let (align, offset_vec) = resolve_anchor(*anchor, *offset);
 
                         egui::Area::new(egui::Id::new(format!("text_{}", i)))

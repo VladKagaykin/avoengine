@@ -179,7 +179,6 @@ pub fn Update_frame() {
             let mut q = q.borrow_mut();
             let events = std::mem::take(&mut *q);
             let SdlState { canvas, .. } = &mut *state;
-            // Передаем события в GUI
             super::gui::Update_gui(canvas, &events);
         });
 
