@@ -151,8 +151,9 @@ pub fn Convert_frame() -> (Vec<u32>, usize, usize) {
     (buf, w, h)
 }
 
-pub fn Update_frame() {
+pub fn Update_frame() -> Vec<String> {
     let (buf, w, h) = Convert_frame();
+    let mut actions = Vec::new();
 
     SDL.with(|c| {
         let mut guard = c.borrow_mut();
@@ -179,11 +180,13 @@ pub fn Update_frame() {
             let mut q = q.borrow_mut();
             let events = std::mem::take(&mut *q);
             let SdlState { canvas, .. } = &mut *state;
-            super::gui::Update_gui(canvas, &events);
+            actions = super::gui::Update_gui(canvas, &events);
         });
 
         state.canvas.present();
     });
+
+    actions
 }
 
 pub fn Get_pressed_keys() -> Vec<i32> {

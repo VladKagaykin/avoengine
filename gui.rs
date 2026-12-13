@@ -18,6 +18,13 @@ pub enum Anchor {
     RightCenter,
 }
 
+#[derive(Clone)]
+pub enum HoverEffect {
+    Color([u8; 4]),
+    Glow([u8; 4]),
+    Submenu(Vec<(String, String)>),
+}
+
 pub enum GuiElement {
     Text {
         template: String,
@@ -30,9 +37,11 @@ pub enum GuiElement {
     Button {
         id: String,
         label: String,
+        color: [u8; 4],
         size: (f32, f32),
         anchor: Anchor,
         offset: (f32, f32),
+        hover_effects: Vec<HoverEffect>,
     },
     Image {
         path: String,
@@ -119,6 +128,11 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                 ));
             });
 
+            let screen_rect = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32),
+            );
+
             let scene = GUI_SCENE.lock().unwrap();
             let objects = GUI_OBJECTS.lock().unwrap();
 
@@ -156,21 +170,143 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                     GuiElement::Button {
                         id,
                         label,
+                        color,
                         size,
                         anchor,
                         offset,
+                        hover_effects,
                     } => {
+                        let mut final_color = *color;
+                        let mut glow_color: Option<[u8; 4]> = None;
+                        let mut submenu: Option<&Vec<(String, String)>> = None;
+
+                        let base_rect =
+                            anchor_rect(screen_rect, *size, *anchor, *offset);
+                        let has_submenu = hover_effects
+                            .iter()
+                            .any(|e| matches!(e, HoverEffect::Submenu(_)));
+                        let mut hover_rect = base_rect;
+                        if has_submenu {
+                            hover_rect.max.x += 300.0;
+                        }
+                        let is_hovered = ctx
+                            .pointer_hover_pos()
+                            .map_or(false, |p| hover_rect.contains(p));
+
+                        if is_hovered {
+                            for effect in hover_effects {
+                                match effect {
+                                    HoverEffect::Color(c) => final_color = *c,
+                                    HoverEffect::Glow(c) => glow_color = Some(*c),
+                                    HoverEffect::Submenu(items) => submenu = Some(items),
+                                }
+                            }
+                        }
+
                         let (align, offset_vec) = resolve_anchor(*anchor, *offset);
                         let mut clicked = false;
+                        let mut button_rect = egui::Rect::NOTHING;
 
                         egui::Area::new(egui::Id::new(format!("btn_{}", id)))
                             .anchor(align, offset_vec)
                             .show(ctx, |ui| {
-                                let btn = ui.add_sized(*size, egui::Button::new(label));
-                                if btn.clicked() {
+                                let desired_size = egui::vec2(size.0, size.1);
+                                let (rect, response) = ui
+                                    .allocate_exact_size(desired_size, egui::Sense::click());
+
+                                                                                                let text_color = egui::Color32::from_rgba_unmultiplied(
+                                    final_color[0],
+                                    final_color[1],
+                                    final_color[2],
+                                    final_color[3],
+                                );
+                                let main_font =
+                                    egui::FontId::new(26.0, egui::FontFamily::Proportional);
+                                let galley = ui.painter().layout_no_wrap(
+                                    label.clone(),
+                                    main_font.clone(),
+                                    text_color,
+                                );
+                                let text_pos = egui::pos2(
+                                    rect.left() + 10.0,
+                                    rect.center().y - galley.size().y * 0.5,
+                                );
+                                let text_center = text_pos
+                                    + egui::vec2(galley.size().x * 0.5, galley.size().y * 0.5);
+
+                                if let Some(gc) = glow_color {
+                                    let (r, g, b, _a) = (gc[0], gc[1], gc[2], gc[3]);
+                                    for (scale, alpha) in
+                                        [(1.35_f32, 25_u8), (1.2, 50), (1.1, 90)]
+                                    {
+                                        let glow_font = egui::FontId::new(
+                                            26.0 * scale,
+                                            egui::FontFamily::Proportional,
+                                        );
+                                        let glow_col = egui::Color32::from_rgba_unmultiplied(
+                                            r, g, b, alpha,
+                                        );
+                                        ui.painter().text(
+                                            text_center,
+                                            egui::Align2::CENTER_CENTER,
+                                            label,
+                                            glow_font,
+                                            glow_col,
+                                        );
+                                    }
+                                }
+
+                                ui.painter().galley(text_pos, galley, text_color);
+
+                                if response.clicked() {
                                     clicked = true;
                                 }
+                                button_rect = rect;
                             });
+
+                        if let Some(items) = submenu {
+                            let base_x = button_rect.right() + 10.0;
+                            let mut y = button_rect.top();
+                            for (sub_label, action_id) in items {
+                                let sub_pos = egui::pos2(base_x, y);
+                                let mut sub_clicked = false;
+                                let mut sub_bottom = y + 36.0;
+                                egui::Area::new(egui::Id::new(format!(
+                                    "sub_{}_{}",
+                                    id, action_id
+                                )))
+                                .fixed_pos(sub_pos)
+                                .show(ctx, |ui| {
+                                    let sub_size = egui::vec2(200.0, 36.0);
+                                    let (rect, response) = ui
+                                        .allocate_exact_size(sub_size, egui::Sense::click());
+                                    let sub_color = if response.hovered() {
+                                        egui::Color32::from_rgb(255, 255, 0)
+                                    } else {
+                                        egui::Color32::WHITE
+                                    };
+                                    let font_id = egui::FontId::new(
+                                        22.0,
+                                        egui::FontFamily::Proportional,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        sub_label,
+                                        font_id,
+                                        sub_color,
+                                    );
+                                    if response.clicked() {
+                                        sub_clicked = true;
+                                    }
+                                    sub_bottom = rect.bottom();
+                                });
+                                if sub_clicked {
+                                    actions.push(action_id.clone());
+                                }
+                                y = sub_bottom + 4.0;
+                            }
+                        }
 
                         if clicked {
                             actions.push(id.clone());
@@ -215,6 +351,39 @@ fn resolve_anchor(anchor: Anchor, offset: (f32, f32)) -> (egui::Align2, egui::Ve
         Anchor::RightCenter => egui::Align2::RIGHT_CENTER,
     };
     (align, egui::Vec2::new(offset.0, offset.1))
+}
+
+fn anchor_rect(
+    screen: egui::Rect,
+    size: (f32, f32),
+    anchor: Anchor,
+    offset: (f32, f32),
+) -> egui::Rect {
+    let sz = egui::vec2(size.0, size.1);
+    let ref_pt = match anchor {
+        Anchor::TopLeft => egui::pos2(screen.left(), screen.top()),
+        Anchor::TopCenter => egui::pos2(screen.center().x, screen.top()),
+        Anchor::TopRight => egui::pos2(screen.right(), screen.top()),
+        Anchor::LeftCenter => egui::pos2(screen.left(), screen.center().y),
+        Anchor::Center => egui::pos2(screen.center().x, screen.center().y),
+        Anchor::RightCenter => egui::pos2(screen.right(), screen.center().y),
+        Anchor::BottomLeft => egui::pos2(screen.left(), screen.bottom()),
+        Anchor::BottomCenter => egui::pos2(screen.center().x, screen.bottom()),
+        Anchor::BottomRight => egui::pos2(screen.right(), screen.bottom()),
+    };
+    let p = ref_pt + egui::vec2(offset.0, offset.1);
+    let min = match anchor {
+        Anchor::TopLeft => p,
+        Anchor::TopCenter => egui::pos2(p.x - sz.x * 0.5, p.y),
+        Anchor::TopRight => egui::pos2(p.x - sz.x, p.y),
+        Anchor::LeftCenter => egui::pos2(p.x, p.y - sz.y * 0.5),
+        Anchor::Center => egui::pos2(p.x - sz.x * 0.5, p.y - sz.y * 0.5),
+        Anchor::RightCenter => egui::pos2(p.x - sz.x, p.y - sz.y * 0.5),
+        Anchor::BottomLeft => egui::pos2(p.x, p.y - sz.y),
+        Anchor::BottomCenter => egui::pos2(p.x - sz.x * 0.5, p.y - sz.y),
+        Anchor::BottomRight => egui::pos2(p.x - sz.x, p.y - sz.y),
+    };
+    egui::Rect::from_min_size(min, sz)
 }
 
 fn font_family(name: &str) -> egui::FontFamily {
