@@ -31,7 +31,7 @@ fn drain_into_delta(pump: &mut sdl2::EventPump, is_captured: bool) {
         match &event {
             Event::Quit { .. } => std::process::exit(0),
             Event::Window { win_event: WindowEvent::Close, .. } => std::process::exit(0),
-            Event::KeyDown { keycode: Some(Keycode::Escape), .. } => std::process::exit(0),
+            // Event::KeyDown { keycode: Some(Keycode::Escape), .. } => std::process::exit(0),
             Event::MouseMotion { xrel, yrel, .. } => {
                 if is_captured {
                     MOUSE_DELTA.with(|d| {
