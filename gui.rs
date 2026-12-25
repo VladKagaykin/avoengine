@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use sdl2::event::Event;
+use sdl2::keyboard::Scancode;
 use sdl2::render::Canvas;
 use sdl2::video::Window;
 
@@ -50,6 +51,29 @@ pub enum GuiElement {
         anchor: Anchor,
         offset: (f32, f32),
         hover_offset: Option<(f32, f32)>,
+    },
+    Slider {
+        id: String,
+        label_template: String,
+        value: f32,
+        min: f32,
+        max: f32,
+        step: f32,
+        decimals: u8,
+        size: (f32, f32),
+        anchor: Anchor,
+        offset: (f32, f32),
+        color: [u8; 4],
+    },
+    KeyBind {
+        action: String,
+        label_template: String,
+        scancode: i32,
+        size: (f32, f32),
+        anchor: Anchor,
+        offset: (f32, f32),
+        color: [u8; 4],
+        hover_color: [u8; 4],
     },
 }
 
@@ -112,6 +136,13 @@ pub fn Init_gui(canvas: &Canvas<Window>) {
     println!("[Gui]Initialithated gui");
 }
 
+fn scancode_to_name(sc: i32) -> String {
+    match Scancode::from_i32(sc) {
+        Some(s) => s.name().to_string(),
+        None => format!("Key({})", sc),
+    }
+}
+
 pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> {
     let mut actions = Vec::new();
 
@@ -119,12 +150,37 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
         let mut egui_opt = e.borrow_mut();
         let egui = egui_opt.as_mut().expect("GUI not initialized");
 
+        // Сканируем события для слайдера (колёсико) и биндинга (клавиши)
+        let mut wheel_delta: f32 = 0.0;
+        let mut key_pressed: Option<i32> = None;
+
         for event in events {
             egui.on_event(&*canvas, event);
+            match event {
+                Event::MouseWheel { y, .. } => {
+                    wheel_delta += *y as f32;
+                }
+                Event::KeyDown {
+                    scancode: Some(sc),
+                    repeat: false,
+                    ..
+                } => {
+                    if key_pressed.is_none() {
+                        key_pressed = Some(*sc as i32);
+                    }
+                }
+                _ => {}
+            }
         }
 
         let (w, h) = canvas.window().size();
         let scale = h as f32 / REFERENCE_HEIGHT;
+
+        let mut scene_guard = GUI_SCENE.lock().unwrap();
+        let objects = GUI_OBJECTS.lock().unwrap();
+
+        let mut pending_slider_changes: Vec<(usize, f32)> = Vec::new();
+        let mut pending_keybind_changes: Vec<(usize, i32)> = Vec::new();
 
         egui.run(|ctx| {
             ensure_fonts(ctx);
@@ -141,10 +197,7 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                 egui::vec2(w as f32, h as f32),
             );
 
-            let scene = GUI_SCENE.lock().unwrap();
-            let objects = GUI_OBJECTS.lock().unwrap();
-
-            for (i, element) in scene.iter().enumerate() {
+            for (i, element) in scene_guard.iter().enumerate() {
                 match element {
                     GuiElement::Text {
                         template,
@@ -475,9 +528,148 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                                 );
                             });
                     }
+                    GuiElement::Slider {
+                        id,
+                        label_template,
+                        value,
+                        min,
+                        max,
+                        step,
+                        decimals,
+                        size,
+                        anchor,
+                        offset,
+                        color,
+                    } => {
+                        let scaled_size = (size.0 * scale, size.1 * scale);
+                        let scaled_offset = (offset.0 * scale, offset.1 * scale);
+                        let (align, offset_vec) = resolve_anchor(*anchor, scaled_offset);
+                        let font_size = 26.0 * scale;
+
+                        egui::Area::new(egui::Id::new(format!("slider_{}", id)))
+                            .anchor(align, offset_vec)
+                            .show(ctx, |ui| {
+                                let desired_size =
+                                    egui::vec2(scaled_size.0, scaled_size.1);
+                                let (rect, response) = ui
+                                    .allocate_exact_size(desired_size, egui::Sense::click());
+                                let is_hovered = response.hovered();
+
+                                let displayed_value = if is_hovered && wheel_delta != 0.0 {
+                                    let nv = (*value + wheel_delta * step)
+                                        .clamp(*min, *max);
+                                    pending_slider_changes.push((i, nv));
+                                    actions.push(format!(
+                                        "{}:{:.*}",
+                                        id, *decimals as usize, nv
+                                    ));
+                                    nv
+                                } else {
+                                    *value
+                                };
+
+                                let text = label_template.replace(
+                                    "{value}",
+                                    &format!("{:.*}", *decimals as usize, displayed_value),
+                                );
+                                let text = format_text(&text, &objects);
+
+                                let text_color = egui::Color32::from_rgba_unmultiplied(
+                                    color[0], color[1], color[2], color[3],
+                                );
+                                let font_id = egui::FontId::new(
+                                    font_size,
+                                    egui::FontFamily::Proportional,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0 * scale, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    text,
+                                    font_id,
+                                    text_color,
+                                );
+                            });
+                    }
+                    GuiElement::KeyBind {
+                        action,
+                        label_template,
+                        scancode,
+                        size,
+                        anchor,
+                        offset,
+                        color,
+                        hover_color,
+                    } => {
+                        let scaled_size = (size.0 * scale, size.1 * scale);
+                        let scaled_offset = (offset.0 * scale, offset.1 * scale);
+                        let (align, offset_vec) = resolve_anchor(*anchor, scaled_offset);
+                        let font_size = 26.0 * scale;
+
+                        egui::Area::new(egui::Id::new(format!("keybind_{}", action)))
+                            .anchor(align, offset_vec)
+                            .show(ctx, |ui| {
+                                let desired_size =
+                                    egui::vec2(scaled_size.0, scaled_size.1);
+                                let (rect, response) = ui
+                                    .allocate_exact_size(desired_size, egui::Sense::click());
+                                let is_hovered = response.hovered();
+
+                                let displayed_scancode =
+                                    if is_hovered && key_pressed.is_some() {
+                                        let new_sc = key_pressed.unwrap();
+                                        pending_keybind_changes.push((i, new_sc));
+                                        actions.push(format!(
+                                            "keybind:{}:{}",
+                                            action, new_sc
+                                        ));
+                                        new_sc
+                                    } else {
+                                        *scancode
+                                    };
+
+                                let key_name = scancode_to_name(displayed_scancode);
+                                let text = label_template.replace("{key}", &key_name);
+                                let text = format_text(&text, &objects);
+
+                                let final_color =
+                                    if is_hovered { *hover_color } else { *color };
+                                let text_color = egui::Color32::from_rgba_unmultiplied(
+                                    final_color[0],
+                                    final_color[1],
+                                    final_color[2],
+                                    final_color[3],
+                                );
+                                let font_id = egui::FontId::new(
+                                    font_size,
+                                    egui::FontFamily::Proportional,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 10.0 * scale, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    text,
+                                    font_id,
+                                    text_color,
+                                );
+                            });
+                    }
                 }
             }
         });
+
+        // Применяем накопленные изменения к сцене
+        for (i, new_val) in pending_slider_changes {
+            if let Some(GuiElement::Slider { value, .. }) = scene_guard.get_mut(i) {
+                *value = new_val;
+            }
+        }
+        for (i, new_sc) in pending_keybind_changes {
+            if let Some(GuiElement::KeyBind { scancode, .. }) = scene_guard.get_mut(i) {
+                *scancode = new_sc;
+            }
+        }
+
+        drop(scene_guard);
+        drop(objects);
 
         egui.paint(canvas);
     });

@@ -51,7 +51,6 @@ fn drain_into_delta(pump: &mut sdl2::EventPump, is_captured: bool) {
             }
             _ => {}
         }
-        // Сохраняем событие для GUI, чтобы он знал об изменении размера окна и кликах
         GUI_EVENTS.with(|q| q.borrow_mut().push(event));
     }
 }
