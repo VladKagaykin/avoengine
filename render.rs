@@ -1,32 +1,65 @@
+use super::*;
 use super::{Screen, Draw_components, Static_scene};
 use super::{tick_system, Engine_settings, gltf_parser};
 use std::sync::Arc;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 pub static RENDER_THREADS: AtomicUsize = AtomicUsize::new(1);
 pub static BSP_ROOT: Mutex<Option<Box<BspNode>>> = Mutex::new(None);
+pub static USE_OPENGL: AtomicBool = AtomicBool::new(true);
 use std::sync::LazyLock;
+
+pub fn Set_opengl_enabled(enabled: bool) {
+    USE_OPENGL.store(enabled, Ordering::Relaxed);
+}
+
+pub fn Set_opengl_shader(vertex_src: &str, fragment_src: &str) -> Result<(), String> {
+    render_opengl::Set_shader(vertex_src, fragment_src)
+}
+
+pub fn Set_opengl_shader_from_files(vertex_path: &str, fragment_path: &str) -> Result<(), String> {
+    render_opengl::Set_shader_from_files(vertex_path, fragment_path)
+}
+
+pub fn Reset_opengl_shader() {
+    render_opengl::Reset_shader();
+}
+
 pub struct Texture {
     pub width: usize,
     pub height: usize,
-    pub pixels: Vec<[u8; 4]>
+    pub pixels: Vec<[u8; 4]>,
+    pub is_fully_opaque: bool,
+    pub gl_id: AtomicU32,
 }
+
 pub static TEXTURE_CACHE: LazyLock<Mutex<HashMap<String, Arc<Texture>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn load_texture(path: &str) -> Option<Arc<Texture>> {
     let mut cache = TEXTURE_CACHE.lock().unwrap();
     if let Some(t) = cache.get(path) { return Some(Arc::clone(t)); }
     let img = image::open(path).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
+    let mut pixels: Vec<[u8; 4]> = Vec::with_capacity((w * h) as usize);
+    let mut is_fully_opaque = true;
+    for p in img.pixels() {
+        let rgba = p.0;
+        if rgba[3] != 255 { is_fully_opaque = false; }
+        pixels.push(rgba);
+    }
     let tex = Arc::new(Texture {
         width: w as usize,
         height: h as usize,
-        pixels: img.pixels().map(|p| p.0).collect(),
+        pixels,
+        is_fully_opaque,
+        gl_id: AtomicU32::new(0),
     });
     cache.insert(path.to_string(), Arc::clone(&tex));
     Some(tex)
 }
+
 #[derive(Clone)]
 pub struct render_triangle {
     pub vertices: [f32; 9],
@@ -37,11 +70,13 @@ pub struct render_triangle {
     pub properties: Arc<HashMap<String, String>>,
     pub light_rgb: [u8; 3],
 }
+
 fn parse_floats(s: &str) -> Vec<f32> {
     s.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|x| x.parse().ok())
         .collect()
 }
+
 fn rotation_matrix(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> [[f32; 3]; 3] {
     let p = pitch_deg.to_radians();
     let y = yaw_deg.to_radians();
@@ -55,6 +90,7 @@ fn rotation_matrix(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> [[f32; 3]; 3]
         [-sy * cr + cy * sp * sr,  sy * sr + cy * sp * cr, cy * cp],
     ]
 }
+
 fn apply_rotation(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
         m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
@@ -62,6 +98,7 @@ fn apply_rotation(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
         m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
 }
+
 pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
     let mut triangles = Vec::new();
     for obj in &objects {
@@ -112,26 +149,32 @@ pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
     }
     triangles
 }
+
 #[derive(Clone, Copy)]
 pub struct Plane {
     pub point: [f32; 3],
     pub normal: [f32; 3]
 }
+
 #[derive(Clone, Copy)]
 pub struct Aabb { pub min: [f32; 3], pub max: [f32; 3] }
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+
+pub fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0]-b[0], a[1]-b[1], a[2]-b[2]]
 }
-fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+
+pub fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
 }
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+
+pub fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [
         a[1]*b[2] - a[2]*b[1],
         a[2]*b[0] - a[0]*b[2],
         a[0]*b[1] - a[1]*b[0],
     ]
 }
+
 fn plane_from_triangle(tri: &render_triangle) -> Option<Plane> {
     let p0 = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
     let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
@@ -147,9 +190,11 @@ fn plane_from_triangle(tri: &render_triangle) -> Option<Plane> {
     let normal = [n_raw[0] / len, n_raw[1] / len, n_raw[2] / len];
     Some(Plane { point: p0, normal })
 }
+
 fn signed_distance(point: [f32; 3], plane: &Plane) -> f32 {
     dot(sub(point, plane.point), plane.normal)
 }
+
 #[derive(Clone)]
 enum TriClass {
     Front,
@@ -157,6 +202,7 @@ enum TriClass {
     Coplanar,
     Spanning
 }
+
 fn classify(tri: &render_triangle, plane: &Plane, eps: f32) -> TriClass {
     let mut front = 0;
     let mut back  = 0;
@@ -174,6 +220,7 @@ fn classify(tri: &render_triangle, plane: &Plane, eps: f32) -> TriClass {
     else if back == 0 { TriClass::Front }
     else { TriClass::Spanning }
 }
+
 #[derive(Clone, Copy)]
 pub struct SplitStats {
     pub splits:   usize,
@@ -182,6 +229,7 @@ pub struct SplitStats {
     pub coplanar: usize,
     pub score:    f32
 }
+
 fn evaluate(
     plane: &Plane,
     tris: &[render_triangle],
@@ -204,6 +252,7 @@ fn evaluate(
     let score = splits as f32 * split_weight + balance;
     SplitStats { splits, front, back, coplanar, score }
 }
+
 pub fn choose_split_plane(tris: &[render_triangle]) -> Option<Plane> {
     let (eps, split_weight, min_leaf, full_scan_limit) = {
         let s = Engine_settings.lock().unwrap();
@@ -240,6 +289,7 @@ pub fn choose_split_plane(tris: &[render_triangle]) -> Option<Plane> {
     }
     return best_plane;
 }
+
 pub enum BspNode {
     Leaf {
         bounds: Aabb,
@@ -253,6 +303,7 @@ pub enum BspNode {
         back:  Box<BspNode>
     }
 }
+
 fn aabb_of(tris: &[render_triangle]) -> Aabb {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
@@ -267,6 +318,7 @@ fn aabb_of(tris: &[render_triangle]) -> Aabb {
     }
     Aabb { min, max }
 }
+
 pub fn build_bsp(tris: Vec<render_triangle>, depth: u32) -> BspNode {
     let (max_depth, eps) = {
         let s = Engine_settings.lock().unwrap();
@@ -302,23 +354,29 @@ pub fn build_bsp(tris: Vec<render_triangle>, depth: u32) -> BspNode {
         back:  Box::new(build_bsp(back,  depth + 1))
     }
 }
+
 pub fn Bake_static_scene() {
     let scene = Static_scene.lock().unwrap().clone();
     let triangles = triangulation(scene);
     let tree = build_bsp(triangles, 0);
     *BSP_ROOT.lock().unwrap() = Some(Box::new(tree));
 }
+
 pub static Z_BUFFER: Mutex<Vec<Vec<f32>>> = Mutex::new(Vec::new());
+
 #[derive(Clone)]
 pub struct spray {
     pub surface: [render_triangle; 2]
 }
+
 pub static SPRAYS: Mutex<Vec<spray>> = Mutex::new(Vec::new());
+
 fn normalize(v: [f32; 3]) -> [f32; 3] {
     let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     if len < 1e-12 { return [0.0, 0.0, 0.0]; }
     [v[0] / len, v[1] / len, v[2] / len]
 }
+
 fn point_in_triangle(p: [f32; 3], tri: &render_triangle, eps: f32) -> bool {
     let a = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
     let b = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
@@ -338,17 +396,20 @@ fn point_in_triangle(p: [f32; 3], tri: &render_triangle, eps: f32) -> bool {
     let v = (d00 * d12 - d01 * d02) * inv;
     u >= -eps && v >= -eps && u + v <= 1.0 + eps
 }
+
 fn tri_plane_dist_sq(p: [f32; 3], tri: &render_triangle) -> Option<f32> {
     let plane = plane_from_triangle(tri)?;
     let d = signed_distance(p, &plane);
     Some(d * d)
 }
+
 fn point_aabb_dist_sq(p: [f32; 3], b: &Aabb) -> f32 {
     let dx = (b.min[0] - p[0]).max(0.0).max(p[0] - b.max[0]);
     let dy = (b.min[1] - p[1]).max(0.0).max(p[1] - b.max[1]);
     let dz = (b.min[2] - p[2]).max(0.0).max(p[2] - b.max[2]);
     dx*dx + dy*dy + dz*dz
 }
+
 fn find_nearest_recursive<'a>(
     node:    &'a BspNode,
     pos: [f32; 3],
@@ -398,6 +459,7 @@ fn find_nearest_recursive<'a>(
         }
     }
 }
+
 fn get_static_light_at(pos: [f32; 3]) -> [u8; 3] {
     let bsp_guard = BSP_ROOT.lock().unwrap();
     if let Some(root) = bsp_guard.as_ref() {
@@ -412,6 +474,7 @@ fn get_static_light_at(pos: [f32; 3]) -> [u8; 3] {
     let cam = super::Camera.lock().unwrap();
     cam.ambient_light
 }
+
 pub fn calculate_dynamic_light_at(pos: [f32; 3], normal: [f32; 3], bsp_root: Option<&BspNode>) -> [u8; 3] {
     let lights = super::Light_queue.lock().unwrap().clone();
     if lights.is_empty() { return [0, 0, 0]; }
@@ -461,13 +524,15 @@ pub fn calculate_dynamic_light_at(pos: [f32; 3], normal: [f32; 3], bsp_root: Opt
     }
     [r.min(255.0) as u8, g.min(255.0) as u8, b.min(255.0) as u8]
 }
-fn combine_light(a: [u8; 3], b: [u8; 3]) -> [u8; 3] {
+
+pub fn combine_light(a: [u8; 3], b: [u8; 3]) -> [u8; 3] {
     [
         (a[0] as u16 + b[0] as u16).min(255) as u8,
         (a[1] as u16 + b[1] as u16).min(255) as u8,
         (a[2] as u16 + b[2] as u16).min(255) as u8,
     ]
 }
+
 pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RGBA_color: [u8; 4]) {
     let tex = match load_texture(&path) {
         Some(t) => t,
@@ -563,6 +628,7 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
     let mut sprays = SPRAYS.lock().unwrap();
     sprays.push(spray { surface: [tri1, tri2] });
 }
+
 pub fn Add_spray(path: String, center_position: [f32; 3], RGBA_color: [u8; 4]) {
     if load_texture(&path).is_none() {
         return;
@@ -585,9 +651,12 @@ pub fn Add_spray(path: String, center_position: [f32; 3], RGBA_color: [u8; 4]) {
     };
     Add_spray_at(path, center_position, n, RGBA_color);
 }
+
 pub static SKELETON_REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<gltf_parser::Skeleton_data>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub static NEXT_SKELETON_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Clone)]
 pub struct Dynamic_components {
     pub x: f32,
@@ -604,6 +673,7 @@ pub struct Dynamic_components {
     pub(crate) baked: Option<Baked_dynamic>,
     pub(crate) last_signature: u64,
 }
+
 #[derive(Clone)]
 pub struct Baked_dynamic {
     pub uvs: Vec<f32>,
@@ -620,20 +690,24 @@ pub struct Baked_dynamic {
     pub buffer_offset: usize,
     pub last_rgba: [u8; 4],
 }
+
 pub static DYNAMIC_TRIS: Mutex<Vec<render_triangle>> = Mutex::new(Vec::new());
 pub static Draw_queue: Mutex<Vec<Dynamic_components>> = Mutex::new(Vec::new());
+
 fn parse_joint_indices_str(s: &str) -> Vec<[u8; 4]> {
     s.split(';').filter_map(|entry| {
         let parts: Vec<u8> = entry.split(',').filter_map(|p| p.parse().ok()).collect();
         if parts.len() == 4 { Some([parts[0], parts[1], parts[2], parts[3]]) } else { None }
     }).collect()
 }
+
 fn parse_joint_weights_str(s: &str) -> Vec<[f32; 4]> {
     s.split(';').filter_map(|entry| {
         let parts: Vec<f32> = entry.split(',').filter_map(|p| p.parse().ok()).collect();
         if parts.len() == 4 { Some([parts[0], parts[1], parts[2], parts[3]]) } else { None }
     }).collect()
 }
+
 fn parse_translation_offsets_str(s: &str) -> HashMap<usize, [f32; 3]> {
     s.split(';').filter_map(|entry| {
         let (idx_str, vals_str) = entry.split_once(':')?;
@@ -642,6 +716,7 @@ fn parse_translation_offsets_str(s: &str) -> HashMap<usize, [f32; 3]> {
         if vals.len() == 3 { Some((idx, [vals[0], vals[1], vals[2]])) } else { None }
     }).collect()
 }
+
 fn parse_rotation_offsets_str(s: &str) -> HashMap<usize, [f32; 4]> {
     s.split(';').filter_map(|entry| {
         let (idx_str, vals_str) = entry.split_once(':')?;
@@ -650,12 +725,15 @@ fn parse_rotation_offsets_str(s: &str) -> HashMap<usize, [f32; 4]> {
         if vals.len() == 4 { Some((idx, [vals[0], vals[1], vals[2], vals[3]])) } else { None }
     }).collect()
 }
+
 fn serialize_translation_offsets_str(m: &HashMap<usize, [f32; 3]>) -> String {
     m.iter().map(|(k, v)| format!("{}:{},{},{}", k, v[0], v[1], v[2])).collect::<Vec<_>>().join(";")
 }
+
 fn serialize_rotation_offsets_str(m: &HashMap<usize, [f32; 4]>) -> String {
     m.iter().map(|(k, v)| format!("{}:{},{},{},{}", k, v[0], v[1], v[2], v[3])).collect::<Vec<_>>().join(";")
 }
+
 fn compute_bone_world(
     i: usize,
     parents: &[Option<usize>],
@@ -675,6 +753,7 @@ fn compute_bone_world(
     }
     computed[i] = true;
 }
+
 impl Dynamic_components {
     pub fn new(special_name: String) -> Self {
         let mut properties = HashMap::new();
@@ -692,12 +771,14 @@ impl Dynamic_components {
             last_signature: 0,
         }
     }
+
     pub fn Attach_skeleton(&mut self, skel: Arc<gltf_parser::Skeleton_data>) -> u64 {
         let id = NEXT_SKELETON_ID.fetch_add(1, Ordering::Relaxed);
         SKELETON_REGISTRY.lock().unwrap().insert(id, skel);
         self.properties.insert("skeleton_id".to_string(), id.to_string());
         id
     }
+
     pub fn Load_from_import(&mut self, result: &gltf_parser::Import_result) -> u64 {
         self.vertices = result.vertices.clone();
         self.properties.insert("uv".to_string(), result.uv.clone());
@@ -715,36 +796,45 @@ impl Dynamic_components {
         self.properties.insert("skeleton_id".to_string(), id.to_string());
         id
     }
+
     pub fn Get_skeleton(&self) -> Option<Arc<gltf_parser::Skeleton_data>> {
         let id_str = self.properties.get("skeleton_id")?;
         let id: u64 = id_str.parse().ok()?;
         SKELETON_REGISTRY.lock().unwrap().get(&id).cloned()
     }
+
     fn get_animation_start_tick(&self) -> u128 {
         self.properties.get("animation_start_tick").and_then(|s| s.parse().ok()).unwrap_or(0)
     }
+
     fn get_animation_speed(&self) -> f32 {
         self.properties.get("animation_speed").and_then(|s| s.parse().ok()).unwrap_or(1.0)
     }
+
     fn get_uvs(&self) -> Vec<f32> {
         self.properties.get("uv").map(|s| parse_floats(s)).unwrap_or_default()
     }
+
     fn get_joint_indices(&self) -> Vec<[u8; 4]> {
         self.properties.get("joint_indices").map(|s| parse_joint_indices_str(s)).unwrap_or_default()
     }
+
     fn get_joint_weights(&self) -> Vec<[f32; 4]> {
         self.properties.get("joint_weights").map(|s| parse_joint_weights_str(s)).unwrap_or_default()
     }
+
     fn get_translation_offsets(&self) -> HashMap<usize, [f32; 3]> {
         self.properties.get("bone_translation_offsets")
             .map(|s| parse_translation_offsets_str(s))
             .unwrap_or_default()
     }
+
     fn get_rotation_offsets(&self) -> HashMap<usize, [f32; 4]> {
         self.properties.get("bone_rotation_offsets")
             .map(|s| parse_rotation_offsets_str(s))
             .unwrap_or_default()
     }
+
     pub fn Play_animation(&mut self, name: String) {
         let skel = match self.Get_skeleton() { Some(s) => s, None => return };
         if !skel.animations.contains_key(&name) { return; }
@@ -755,6 +845,7 @@ impl Dynamic_components {
         }
         self.animations_in_play.push(name);
     }
+
     pub fn Set_default_animation(&mut self, name: String) {
         let skel = match self.Get_skeleton() { Some(s) => s, None => return };
         if skel.animations.contains_key(&name) {
@@ -765,11 +856,13 @@ impl Dynamic_components {
             }
         }
     }
+
     pub fn Stop_all_animations(&mut self) {
         self.animations_in_play.clear();
         let tick = tick_system::Get_current_tick();
         self.properties.insert("animation_start_tick".to_string(), tick.to_string());
     }
+
     pub fn update_animations(&mut self, current_tick: u128, tick_ms: f32) {
         if self.animations_in_play.is_empty() { return; }
         let skel = match self.Get_skeleton() { Some(s) => s, None => return };
@@ -786,6 +879,7 @@ impl Dynamic_components {
             self.properties.insert("animation_start_tick".to_string(), current_tick.to_string());
         }
     }
+
     pub fn Set_x(&mut self, delta: f32) { self.x += delta; }
     pub fn Set_y(&mut self, delta: f32) { self.y += delta; }
     pub fn Set_z(&mut self, delta: f32) { self.z += delta; }
@@ -796,16 +890,19 @@ impl Dynamic_components {
     pub fn Set_G(&mut self, delta: i16) { self.RGBA_color[1] = (self.RGBA_color[1] as i16 + delta).clamp(0, 255) as u8; }
     pub fn Set_B(&mut self, delta: i16) { self.RGBA_color[2] = (self.RGBA_color[2] as i16 + delta).clamp(0, 255) as u8; }
     pub fn Set_A(&mut self, delta: i16) { self.RGBA_color[3] = (self.RGBA_color[3] as i16 + delta).clamp(0, 255) as u8; }
+
     pub fn Set_animation_speed(&mut self, delta: f32) {
         let cur = self.get_animation_speed();
         self.properties.insert("animation_speed".to_string(), (cur + delta).max(0.0).to_string());
     }
+
     pub fn Set_bone_translation(&mut self, bone_idx: usize, dx: f32, dy: f32, dz: f32) {
         let mut m = self.get_translation_offsets();
         let e = m.entry(bone_idx).or_insert([0.0; 3]);
         e[0] += dx; e[1] += dy; e[2] += dz;
         self.properties.insert("bone_translation_offsets".to_string(), serialize_translation_offsets_str(&m));
     }
+
     pub fn Set_bone_rotation(&mut self, bone_idx: usize, dx: f32, dy: f32, dz: f32) {
         let hx = (dx * 0.5).sin(); let cx = (dx * 0.5).cos();
         let hy = (dy * 0.5).sin(); let cy = (dy * 0.5).cos();
@@ -821,6 +918,7 @@ impl Dynamic_components {
         *e = gltf_parser::quat_mul(*e, q);
         self.properties.insert("bone_rotation_offsets".to_string(), serialize_rotation_offsets_str(&m));
     }
+
     pub fn Get_x(&self) -> f32 { self.x }
     pub fn Get_y(&self) -> f32 { self.y }
     pub fn Get_z(&self) -> f32 { self.z }
@@ -832,10 +930,12 @@ impl Dynamic_components {
     pub fn Get_B(&self) -> u8 { self.RGBA_color[2] }
     pub fn Get_A(&self) -> u8 { self.RGBA_color[3] }
     pub fn Get_animation_speed(&self) -> f32 { self.get_animation_speed() }
+
     pub fn Get_current_animation_time(&self) -> f32 {
         let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
         self.Get_current_animation_time_at(tick_system::Get_current_tick(), tick_ms)
     }
+
     pub fn Get_current_animation_time_at(&self, current_tick: u128, tick_ms: f32) -> f32 {
         let (anim_name, is_once) = match (
             self.animations_in_play.first(),
@@ -851,15 +951,19 @@ impl Dynamic_components {
         if anim.duration <= 0.0 { return 0.0; }
         if is_once { elapsed.min(anim.duration) } else { elapsed % anim.duration }
     }
+
     pub fn Get_bone_names(&self) -> Vec<String> {
         self.Get_skeleton().map(|s| s.bones.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
     }
+
     pub fn Get_animation_names(&self) -> Vec<String> {
         self.Get_skeleton().map(|s| s.animations.keys().cloned().collect()).unwrap_or_default()
     }
+
     pub fn Get_bone_index(&self, bone_name: &str) -> Option<usize> {
         self.Get_skeleton().and_then(|s| s.bones.iter().position(|b| b.name == bone_name))
     }
+
     pub fn Get_bone_local_translation(&self, bone_name: &str) -> Option<[f32; 3]> {
         let skel = self.Get_skeleton()?;
         let idx = skel.bones.iter().position(|b| b.name == bone_name)?;
@@ -877,6 +981,7 @@ impl Dynamic_components {
         let off = self.get_translation_offsets().get(&idx).copied().unwrap_or([0.0; 3]);
         Some([base[0] + off[0], base[1] + off[1], base[2] + off[2]])
     }
+
     pub fn Get_bone_local_rotation(&self, bone_name: &str) -> Option<[f32; 4]> {
         let skel = self.Get_skeleton()?;
         let idx = skel.bones.iter().position(|b| b.name == bone_name)?;
@@ -897,10 +1002,12 @@ impl Dynamic_components {
             Some(base)
         }
     }
+
     pub fn compute_pose(&self) -> (Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>) {
         let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
         self.compute_pose_at(tick_system::Get_current_tick(), tick_ms)
     }
+
     pub fn compute_pose_at(&self, current_tick: u128, tick_ms: f32) -> (Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>) {
         let skel = match self.Get_skeleton() { Some(s) => s, None => return (Vec::new(), Vec::new()) };
         let n = skel.bones.len();
@@ -962,16 +1069,19 @@ impl Dynamic_components {
         for i in 0..n { compute_bone_world(i, &parents, &local, &mut world, &mut computed); }
         (local, world)
     }
+
     pub fn Get_bone_world_transform(&self, bone_name: &str) -> Option<[[f32; 4]; 4]> {
         let skel = self.Get_skeleton()?;
         let idx = skel.bones.iter().position(|b| b.name == bone_name)?;
         let (_, world) = self.compute_pose();
         world.get(idx).copied()
     }
+
     pub fn Get_bone_world_position(&self, bone_name: &str) -> Option<[f32; 3]> {
         let m = self.Get_bone_world_transform(bone_name)?;
         Some([m[0][3] + self.x, m[1][3] + self.y, m[2][3] + self.z])
     }
+
     pub fn Get_bone_world_rotation(&self, bone_name: &str) -> Option<[f32; 4]> {
         let m = self.Get_bone_world_transform(bone_name)?;
         let trace = m[0][0] + m[1][1] + m[2][2];
@@ -990,6 +1100,7 @@ impl Dynamic_components {
         }
     }
 }
+
 fn compute_signature(obj: &Dynamic_components) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for v in [obj.x, obj.y, obj.z, obj.pitch, obj.yaw, obj.roll] {
@@ -1000,12 +1111,14 @@ fn compute_signature(obj: &Dynamic_components) -> u64 {
     h = h.wrapping_mul(0x100000001b3);
     h
 }
+
 fn object_is_animated(obj: &Dynamic_components) -> bool {
     !obj.animations_in_play.is_empty()
         || obj.properties.contains_key("default_animation")
         || obj.properties.contains_key("bone_translation_offsets")
         || obj.properties.contains_key("bone_rotation_offsets")
 }
+
 pub fn Bake_dynamic_scene() {
     let mut queue = Draw_queue.lock().unwrap();
     let mut buf: Vec<render_triangle> = Vec::new();
@@ -1052,13 +1165,15 @@ pub fn Bake_dynamic_scene() {
     }
     *DYNAMIC_TRIS.lock().unwrap() = buf;
 }
-struct CameraBasis {
-    right: [f32; 3],
-    up: [f32; 3],
-    forward: [f32; 3],
-    position: [f32; 3],
+
+pub struct CameraBasis {
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub position: [f32; 3],
 }
-fn compute_camera_basis() -> CameraBasis {
+
+pub fn compute_camera_basis() -> CameraBasis {
     let cam = super::Camera.lock().unwrap();
     let position = [cam.camera_x, cam.camera_y, cam.camera_z];
     let yaw = cam.camera_yaw.to_radians();
@@ -1077,11 +1192,13 @@ fn compute_camera_basis() -> CameraBasis {
     } else { (right_base, up_base) };
     CameraBasis { right, up, forward, position }
 }
-fn to_view_space(p: [f32; 3], basis: &CameraBasis) -> [f32; 3] {
+
+pub fn to_view_space(p: [f32; 3], basis: &CameraBasis) -> [f32; 3] {
     let v = sub(p, basis.position);
     [dot(v, basis.right), dot(v, basis.up), dot(v, basis.forward)]
 }
-fn sphere_in_frustum(c: [f32; 3], r: f32, near: f32, tan_h: f32, tan_v: f32) -> bool {
+
+pub fn sphere_in_frustum(c: [f32; 3], r: f32, near: f32, tan_h: f32, tan_v: f32) -> bool {
     if c[2] + r < near { return false; }
     let z = c[2] + r;
     if c[0] - r > z * tan_h { return false; }
@@ -1090,7 +1207,8 @@ fn sphere_in_frustum(c: [f32; 3], r: f32, near: f32, tan_h: f32, tan_v: f32) -> 
     if c[1] + r + z * tan_v < 0.0 { return false; }
     true
 }
-fn tri_outside_frustum(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], near: f32, tan_h: f32, tan_v: f32) -> bool {
+
+pub fn tri_outside_frustum(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], near: f32, tan_h: f32, tan_v: f32) -> bool {
     if v0[2] < near && v1[2] < near && v2[2] < near { return true; }
     if v0[0] > v0[2]*tan_h && v1[0] > v1[2]*tan_h && v2[0] > v2[2]*tan_h { return true; }
     if v0[0] < -v0[2]*tan_h && v1[0] < -v1[2]*tan_h && v2[0] < -v2[2]*tan_h { return true; }
@@ -1098,11 +1216,13 @@ fn tri_outside_frustum(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], near: f32, tan_
     if v0[1] < -v0[2]*tan_v && v1[1] < -v1[2]*tan_v && v2[1] < -v2[2]*tan_v { return true; }
     false
 }
+
 fn intersect_near(a: [f32; 3], b: [f32; 3], uva: [f32; 2], uvb: [f32; 2], near: f32) -> ([f32; 3], [f32; 2]) {
     let t = (near - a[2]) / (b[2] - a[2]);
     ([a[0] + t*(b[0]-a[0]), a[1] + t*(b[1]-a[1]), near],
      [uva[0] + t*(uvb[0]-uva[0]), uva[1] + t*(uvb[1]-uva[1])])
 }
+
 fn clip_near_arr(tri: &[([f32; 3], [f32; 2]); 3], near: f32, out: &mut [([f32; 3], [f32; 2]); 4]) -> usize {
     let mut n = 0usize;
     for i in 0..3 {
@@ -1119,10 +1239,12 @@ fn clip_near_arr(tri: &[([f32; 3], [f32; 2]); 3], near: f32, out: &mut [([f32; 3
     }
     n
 }
+
 fn project(v: [f32; 3], focal: f32, width: f32, height: f32) -> ([f32; 2], f32) {
     let inv_z = 1.0 / v[2];
     ([width*0.5 + v[0]*inv_z*focal, height*0.5 - v[1]*inv_z*focal], inv_z)
 }
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize_triangle(
     v0: [f32; 3], v1: [f32; 3], v2: [f32; 3],
@@ -1261,6 +1383,7 @@ fn rasterize_triangle(
         }
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 fn draw_render_triangle(
     tri: &render_triangle,
@@ -1314,6 +1437,7 @@ fn draw_render_triangle(
         );
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 fn render_node(
     node: &BspNode,
@@ -1353,6 +1477,7 @@ fn render_node(
         }
     }
 }
+
 fn transform_object_into_buffer(
     obj: &Dynamic_components,
     buf: &mut [render_triangle],
@@ -1416,7 +1541,8 @@ fn transform_object_into_buffer(
         ];
     }
 }
-fn update_dynamic_visible(basis: &CameraBasis, near: f32, tan_h: f32, tan_v: f32) -> Vec<(usize, usize)> {
+
+pub fn update_dynamic_visible(basis: &CameraBasis, near: f32, tan_h: f32, tan_v: f32) -> Vec<(usize, usize)> {
     let mut queue = Draw_queue.lock().unwrap();
     let mut buf   = DYNAMIC_TRIS.lock().unwrap();
     let tick = tick_system::Get_current_tick();
@@ -1440,6 +1566,7 @@ fn update_dynamic_visible(basis: &CameraBasis, near: f32, tan_h: f32, tan_v: f32
     }
     ranges
 }
+
 fn ray_sphere_t(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> Option<f32> {
     let m = sub(o, c);
     let a = dot(d, d);
@@ -1454,6 +1581,7 @@ fn ray_sphere_t(o: [f32; 3], d: [f32; 3], c: [f32; 3], r: f32) -> Option<f32> {
     let t1 = (-b + s) / a;
     if t1 > 1e-4 { Some(t1) } else { None }
 }
+
 pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3], [f32; 3])> {
     let mut queue = Draw_queue.lock().unwrap();
     let mut buf   = DYNAMIC_TRIS.lock().unwrap();
@@ -1508,6 +1636,7 @@ pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3]
     }
     best_hit.map(|(p, n)| (best_t, p, n))
 }
+
 pub fn init_render(width: usize, height: usize, num_threads: usize) {
     {
         let mut zbuf = Z_BUFFER.lock().unwrap();
@@ -1515,7 +1644,12 @@ pub fn init_render(width: usize, height: usize, num_threads: usize) {
     }
     RENDER_THREADS.store(num_threads.max(1), Ordering::Relaxed);
 }
+
 pub fn Render_frame() {
+    if USE_OPENGL.load(Ordering::Relaxed) {
+        render_opengl::Render_frame();
+        return;
+    }
     let empty_color = super::Empty_pixel.lock().unwrap().color;
     let basis = compute_camera_basis();
     let fov_v_rad = {
@@ -1575,6 +1709,7 @@ pub fn Render_frame() {
         }
     });
 }
+
 fn collect_all_triangles(node: &BspNode, out: &mut Vec<render_triangle>) {
     match node {
         BspNode::Leaf { triangles, .. } => { out.extend(triangles.iter().cloned()); }
@@ -1585,6 +1720,7 @@ fn collect_all_triangles(node: &BspNode, out: &mut Vec<render_triangle>) {
         }
     }
 }
+
 fn ray_aabb_t(origin: [f32; 3], dir: [f32; 3], b: &Aabb) -> Option<f32> {
     let mut tmin = f32::NEG_INFINITY;
     let mut tmax = f32::INFINITY;
@@ -1603,6 +1739,7 @@ fn ray_aabb_t(origin: [f32; 3], dir: [f32; 3], b: &Aabb) -> Option<f32> {
     }
     if tmax < 0.0 { None } else { Some(tmin.max(0.0)) }
 }
+
 fn raycast_shadow_bsp(node: &BspNode, origin: [f32; 3], dir: [f32; 3], max_t: f32) -> f32 {
     match node {
         BspNode::Leaf { triangles, bounds, .. } => {
@@ -1681,6 +1818,7 @@ fn raycast_shadow_bsp(node: &BspNode, origin: [f32; 3], dir: [f32; 3], max_t: f3
         }
     }
 }
+
 fn raycast_shadow_list(origin: [f32; 3], dir: [f32; 3], max_t: f32, tris: &[render_triangle]) -> f32 {
     let mut transmission = 1.0f32;
     for tri in tris {
@@ -1708,6 +1846,7 @@ fn raycast_shadow_list(origin: [f32; 3], dir: [f32; 3], max_t: f32, tris: &[rend
     }
     transmission
 }
+
 pub fn Bake_light() {
     let lights = super::Static_light.lock().unwrap().clone();
     let all_tris: Vec<render_triangle> = {
@@ -1723,6 +1862,7 @@ pub fn Bake_light() {
         bake_light_node(root, &lights, &all_tris);
     }
 }
+
 fn bake_light_node(node: &mut BspNode, lights: &[super::Light_components], all_tris: &[render_triangle]) {
     match node {
         BspNode::Leaf { triangles, .. } => {
@@ -1739,6 +1879,7 @@ fn bake_light_node(node: &mut BspNode, lights: &[super::Light_components], all_t
         }
     }
 }
+
 fn calculate_light_for_triangle(tri: &render_triangle, lights: &[super::Light_components], all_tris: &[render_triangle]) -> [u8; 3] {
     let cx = (tri.vertices[0] + tri.vertices[3] + tri.vertices[6]) / 3.0;
     let cy = (tri.vertices[1] + tri.vertices[4] + tri.vertices[7]) / 3.0;

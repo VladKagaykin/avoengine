@@ -5,7 +5,8 @@ use sdl2::event::{Event, WindowEvent};
 use sdl2::keyboard::Keycode;
 use sdl2::pixels::PixelFormatEnum;
 use sdl2::render::{Canvas, Texture, TextureCreator};
-use sdl2::video::{Window, WindowContext};
+use sdl2::video::{Window, WindowContext, GLContext};
+use std::sync::atomic::Ordering;
 
 use super::{Engine_settings, Screen};
 
@@ -15,6 +16,7 @@ pub struct SdlState {
     pub event_pump: sdl2::EventPump,
     pub canvas: Canvas<Window>,
     pub texture: Texture,
+    pub gl_ctx: Option<GLContext>,
     pub mouse: sdl2::mouse::MouseUtil,
     pub is_captured: bool,
 }
@@ -31,7 +33,6 @@ fn drain_into_delta(pump: &mut sdl2::EventPump, is_captured: bool) {
         match &event {
             Event::Quit { .. } => std::process::exit(0),
             Event::Window { win_event: WindowEvent::Close, .. } => std::process::exit(0),
-            // Event::KeyDown { keycode: Some(Keycode::Escape), .. } => std::process::exit(0),
             Event::MouseMotion { xrel, yrel, .. } => {
                 if is_captured {
                     MOUSE_DELTA.with(|d| {
@@ -66,17 +67,28 @@ pub fn Create_window() {
     let video = sdl.video().expect("SDL video subsystem init failed");
     let mouse = sdl.mouse();
 
-    let window = video
-        .window(&name, width, height)
-        .position_centered()
-        .resizable()
-        .build()
-        .expect("failed to create window");
+    let use_opengl = super::render::USE_OPENGL.load(Ordering::Relaxed);
 
-    let canvas = window
-        .into_canvas()
-        .build()
-        .expect("failed to create canvas");
+    let mut wb = video.window(&name, width, height);
+    wb.position_centered().resizable();
+    if use_opengl {
+        wb.opengl();
+    }
+    let window = wb.build().expect("failed to create window");
+
+    let gl_ctx = if use_opengl {
+        let ctx = window.gl_create_context().expect("gl_create_context failed");
+        window.gl_make_current(&ctx).expect("gl_make_current failed");
+        gl::load_with(|symbol| {
+            video.gl_get_proc_address(symbol) as *const _
+        });
+        println!("[Window]OpenGL context ready");
+        Some(ctx)
+    } else {
+        None
+    };
+
+    let canvas = window.into_canvas().build().expect("failed to create canvas");
 
     let texture_creator: &'static TextureCreator<WindowContext> =
         Box::leak(Box::new(canvas.texture_creator()));
@@ -94,11 +106,23 @@ pub fn Create_window() {
             event_pump,
             canvas,
             texture,
+            gl_ctx,
             mouse,
             is_captured: false,
         });
     });
-    println!("[Window]Window created");
+    println!("[Window]Window created (opengl={})", use_opengl);
+}
+
+pub fn Make_gl_current() {
+    SDL.with(|c| {
+        let guard = c.borrow();
+        if let Some(state) = guard.as_ref() {
+            if let Some(gl_ctx) = state.gl_ctx.as_ref() {
+                let _ = state.canvas.window().gl_make_current(gl_ctx);
+            }
+        }
+    });
 }
 
 pub fn With_canvas_and_pump<F, R>(f: F) -> R

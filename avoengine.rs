@@ -8,6 +8,7 @@ pub mod tick_system;
 pub mod gltf_parser;
 pub mod physics;
 pub mod sound;
+pub mod render_opengl;
 
 // структура настроек движка
 pub struct Settings {
@@ -129,7 +130,7 @@ pub struct Physics_properties {
 //стандартная физика
 pub static Earth: Mutex<Physics_properties> = Mutex::new(Physics_properties {
     g: 9.8,
-    resistance_in_air: 1.0,
+    resistance_in_air: 5.0,
     atmosphere_density: 0.1
 });
 // структура физической карты(хитбоксы) то же самое, что и у графических элементов, но без графики
