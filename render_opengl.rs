@@ -2,7 +2,6 @@ use super::*;
 use crate::*;
 use crate::render::*;
 use gl::types::*;
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::sync::atomic::Ordering;
@@ -13,20 +12,17 @@ layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_color;
 layout(location = 3) in vec3 a_light;
 layout(location = 4) in float a_alpha_test;
-
-uniform mat4 u_view_proj;
-
+uniform mat4 u_proj;
 out vec2 v_uv;
 out vec4 v_color;
 out vec3 v_light;
 out float v_alpha_test;
-
 void main() {
     v_uv = a_uv;
     v_color = a_color;
     v_light = a_light;
     v_alpha_test = a_alpha_test;
-    gl_Position = u_view_proj * vec4(a_pos, 1.0);
+    gl_Position = u_proj * vec4(a_pos, 1.0);
 }
 "#;
 
@@ -35,12 +31,9 @@ in vec2 v_uv;
 in vec4 v_color;
 in vec3 v_light;
 in float v_alpha_test;
-
 uniform sampler2D u_texture;
 uniform int u_use_texture;
-
 out vec4 frag_color;
-
 void main() {
     vec4 tex = (u_use_texture != 0) ? texture(u_texture, v_uv) : vec4(1.0);
     vec3 rgb = tex.rgb * v_color.rgb * v_light;
@@ -68,20 +61,22 @@ struct GlState {
     fragment_src: String,
 }
 
-static GL_STATE: LazyLock<Mutex<GlState>> = LazyLock::new(|| Mutex::new(GlState {
-    initialized: false,
-    vao: 0,
-    vbo: 0,
-    program: 0,
-    fbo: 0,
-    fbo_color: 0,
-    fbo_depth: 0,
-    fbo_w: 0,
-    fbo_h: 0,
-    needs_shader_compile: true,
-    vertex_src: DEFAULT_VERTEX_SHADER.to_string(),
-    fragment_src: DEFAULT_FRAGMENT_SHADER.to_string(),
-}));
+static GL_STATE: LazyLock<Mutex<GlState>> = LazyLock::new(|| {
+    Mutex::new(GlState {
+        initialized: false,
+        vao: 0,
+        vbo: 0,
+        program: 0,
+        fbo: 0,
+        fbo_color: 0,
+        fbo_depth: 0,
+        fbo_w: 0,
+        fbo_h: 0,
+        needs_shader_compile: true,
+        vertex_src: DEFAULT_VERTEX_SHADER.to_string(),
+        fragment_src: DEFAULT_FRAGMENT_SHADER.to_string(),
+    })
+});
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -100,7 +95,6 @@ pub fn Set_shader(vertex_src: &str, fragment_src: &str) -> Result<(), String> {
     state.vertex_src = vertex_src.to_string();
     state.fragment_src = fragment_src.to_string();
     state.needs_shader_compile = true;
-
     if state.initialized {
         match link_program(&state.vertex_src, &state.fragment_src) {
             Ok(prog) => {
@@ -145,7 +139,6 @@ fn compile_shader(src: &str, shader_type: GLenum) -> Result<GLuint, String> {
             .map_err(|_| "shader source contains NUL".to_string())?;
         gl::ShaderSource(shader, 1, &c_str.as_ptr(), std::ptr::null());
         gl::CompileShader(shader);
-
         let mut status = 0;
         gl::GetShaderiv(shader, gl::COMPILE_STATUS, &mut status);
         if status == 0 {
@@ -165,18 +158,14 @@ fn link_program(vertex_src: &str, fragment_src: &str) -> Result<GLuint, String> 
     unsafe {
         let vs = compile_shader(vertex_src, gl::VERTEX_SHADER)?;
         let fs = compile_shader(fragment_src, gl::FRAGMENT_SHADER)?;
-
         let program = gl::CreateProgram();
         gl::AttachShader(program, vs);
         gl::AttachShader(program, fs);
         gl::LinkProgram(program);
-
         let mut status = 0;
         gl::GetProgramiv(program, gl::LINK_STATUS, &mut status);
-
         gl::DeleteShader(vs);
         gl::DeleteShader(fs);
-
         if status == 0 {
             let mut len = 0;
             gl::GetProgramiv(program, gl::INFO_LOG_LENGTH, &mut len);
@@ -219,62 +208,15 @@ fn ensure_gl_texture(tex: &Texture) -> GLuint {
     }
 }
 
-fn mat4_mul(a: [[f32; 4]; 4], b: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    let mut r = [[0.0f32; 4]; 4];
-    for i in 0..4 {
-        for j in 0..4 {
-            let mut s = 0.0;
-            for k in 0..4 {
-                s += a[i][k] * b[k][j];
-            }
-            r[i][j] = s;
-        }
-    }
-    r
-}
-
-fn build_view_matrix(basis: &CameraBasis) -> [[f32; 4]; 4] {
-    let p = basis.position;
-    let r = basis.right;
-    let u = basis.up;
-    let f = basis.forward;
-    [
-        [r[0], r[1], r[2], -dot(r, p)],
-        [u[0], u[1], u[2], -dot(u, p)],
-        [f[0], f[1], f[2], -dot(f, p)],
-        [0.0, 0.0, 0.0, 1.0],
-    ]
-}
-
-fn build_proj_matrix(
-    focal: f32,
-    width: usize,
-    height: usize,
-    near: f32,
-    far: f32,
-) -> [[f32; 4]; 4] {
+fn build_proj_matrix(focal: f32, width: usize, height: usize, near: f32) -> [[f32; 4]; 4] {
     let fx = focal / (width as f32 * 0.5);
     let fy = focal / (height as f32 * 0.5);
-    let f_n = far - near;
     [
         [fx, 0.0, 0.0, 0.0],
         [0.0, -fy, 0.0, 0.0],
-        [0.0, 0.0, (far + near) / f_n, -2.0 * far * near / f_n],
+        [0.0, 0.0, -1.0, 2.0 * near],
         [0.0, 0.0, 1.0, 0.0],
     ]
-}
-
-fn build_view_proj(
-    basis: &CameraBasis,
-    focal: f32,
-    width: usize,
-    height: usize,
-    near: f32,
-    far: f32,
-) -> [[f32; 4]; 4] {
-    let v = build_view_matrix(basis);
-    let p = build_proj_matrix(focal, width, height, near, far);
-    mat4_mul(p, v)
 }
 
 fn mat4_to_col_major(m: [[f32; 4]; 4]) -> [f32; 16] {
@@ -286,19 +228,6 @@ fn mat4_to_col_major(m: [[f32; 4]; 4]) -> [f32; 16] {
     ]
 }
 
-fn triangle_culled(
-    tri: &render_triangle,
-    basis: &CameraBasis,
-    near: f32,
-    tan_h: f32,
-    tan_v: f32,
-) -> bool {
-    let v0 = to_view_space([tri.vertices[0], tri.vertices[1], tri.vertices[2]], basis);
-    let v1 = to_view_space([tri.vertices[3], tri.vertices[4], tri.vertices[5]], basis);
-    let v2 = to_view_space([tri.vertices[6], tri.vertices[7], tri.vertices[8]], basis);
-    tri_outside_frustum(v0, v1, v2, near, tan_h, tan_v)
-}
-
 struct GlTriangle {
     pos: [[f32; 3]; 3],
     uv: [[f32; 2]; 3],
@@ -306,17 +235,51 @@ struct GlTriangle {
     light: [f32; 3],
     alpha_test: f32,
     texture: Option<Arc<Texture>>,
+    depth_key: f32,
 }
 
-fn prepare_gl_triangle(tri: &render_triangle, bsp_root: Option<&BspNode>) -> GlTriangle {
+fn intersect_near(
+    a: [f32; 3],
+    b: [f32; 3],
+    uva: [f32; 2],
+    uvb: [f32; 2],
+    near: f32,
+) -> ([f32; 3], [f32; 2]) {
+    let t = (near - a[2]) / (b[2] - a[2]);
+    (
+        [
+            a[0] + t * (b[0] - a[0]),
+            a[1] + t * (b[1] - a[1]),
+            near,
+        ],
+        [
+            uva[0] + t * (uvb[0] - uva[0]),
+            uva[1] + t * (uvb[1] - uva[1]),
+        ],
+    )
+}
+
+fn push_visible_triangle(
+    tri: &render_triangle,
+    basis: &CameraBasis,
+    near: f32,
+    tan_h: f32,
+    tan_v: f32,
+    bsp_root: Option<&BspNode>,
+    out: &mut Vec<GlTriangle>,
+) {
     let p0 = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
     let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
     let p2 = [tri.vertices[6], tri.vertices[7], tri.vertices[8]];
-
+    let v0 = to_view_space(p0, basis);
+    let v1 = to_view_space(p1, basis);
+    let v2 = to_view_space(p2, basis);
+    if tri_outside_frustum(v0, v1, v2, near, tan_h, tan_v) {
+        return;
+    }
     let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
     let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
     let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
-
     let e1 = sub(p1, p0);
     let e2 = sub(p2, p0);
     let n_raw = cross(e1, e2);
@@ -327,30 +290,67 @@ fn prepare_gl_triangle(tri: &render_triangle, bsp_root: Option<&BspNode>) -> GlT
     } else {
         [0.0, 1.0, 0.0]
     };
-
     let dyn_light = calculate_dynamic_light_at([cx, cy, cz], normal, bsp_root);
     let light_rgb = combine_light(tri.light_rgb, dyn_light);
-
-    GlTriangle {
-        pos: [p0, p1, p2],
-        uv: [
-            [tri.uvs[0], tri.uvs[1]],
-            [tri.uvs[2], tri.uvs[3]],
-            [tri.uvs[4], tri.uvs[5]],
-        ],
-        color: [
-            tri.RGBA_color[0] as f32 / 255.0,
-            tri.RGBA_color[1] as f32 / 255.0,
-            tri.RGBA_color[2] as f32 / 255.0,
-            tri.RGBA_color[3] as f32 / 255.0,
-        ],
-        light: [
-            light_rgb[0] as f32 / 255.0,
-            light_rgb[1] as f32 / 255.0,
-            light_rgb[2] as f32 / 255.0,
-        ],
-        alpha_test: tri.alpha_test as f32 / 255.0,
-        texture: tri.texture.clone(),
+    let color = [
+        tri.RGBA_color[0] as f32 / 255.0,
+        tri.RGBA_color[1] as f32 / 255.0,
+        tri.RGBA_color[2] as f32 / 255.0,
+        tri.RGBA_color[3] as f32 / 255.0,
+    ];
+    let light = [
+        light_rgb[0] as f32 / 255.0,
+        light_rgb[1] as f32 / 255.0,
+        light_rgb[2] as f32 / 255.0,
+    ];
+    let alpha_test = tri.alpha_test as f32 / 255.0;
+    let uv0 = [tri.uvs[0], tri.uvs[1]];
+    let uv1 = [tri.uvs[2], tri.uvs[3]];
+    let uv2 = [tri.uvs[4], tri.uvs[5]];
+    if v0[2] > near && v1[2] > near && v2[2] > near {
+        out.push(GlTriangle {
+            pos: [v0, v1, v2],
+            uv: [uv0, uv1, uv2],
+            color,
+            light,
+            alpha_test,
+            texture: tri.texture.clone(),
+            depth_key: (v0[2] + v1[2] + v2[2]) / 3.0,
+        });
+        return;
+    }
+    let src = [(v0, uv0), (v1, uv1), (v2, uv2)];
+    let mut poly: Vec<([f32; 3], [f32; 2])> = Vec::with_capacity(4);
+    for i in 0..3 {
+        let (a, uva) = src[i];
+        let (b, uvb) = src[(i + 1) % 3];
+        let a_in = a[2] > near;
+        let b_in = b[2] > near;
+        if b_in {
+            if !a_in {
+                poly.push(intersect_near(a, b, uva, uvb, near));
+            }
+            poly.push((b, uvb));
+        } else if a_in {
+            poly.push(intersect_near(a, b, uva, uvb, near));
+        }
+    }
+    if poly.len() < 3 {
+        return;
+    }
+    for i in 1..poly.len() - 1 {
+        let a = poly[0];
+        let b = poly[i];
+        let c = poly[i + 1];
+        out.push(GlTriangle {
+            pos: [a.0, b.0, c.0],
+            uv: [a.1, b.1, c.1],
+            color,
+            light,
+            alpha_test,
+            texture: tri.texture.clone(),
+            depth_key: (a.0[2] + b.0[2] + c.0[2]) / 3.0,
+        });
     }
 }
 
@@ -383,9 +383,7 @@ fn collect_bsp_visible(
     match node {
         BspNode::Leaf { triangles, .. } => {
             for t in triangles {
-                if !triangle_culled(t, basis, near, tan_h, tan_v) {
-                    out.push(prepare_gl_triangle(t, Some(shadow_root)));
-                }
+                push_visible_triangle(t, basis, near, tan_h, tan_v, Some(shadow_root), out);
             }
         }
         BspNode::Internal {
@@ -395,9 +393,7 @@ fn collect_bsp_visible(
             ..
         } => {
             for t in coplanar {
-                if !triangle_culled(t, basis, near, tan_h, tan_v) {
-                    out.push(prepare_gl_triangle(t, Some(shadow_root)));
-                }
+                push_visible_triangle(t, basis, near, tan_h, tan_v, Some(shadow_root), out);
             }
             collect_bsp_visible(front, shadow_root, basis, near, tan_h, tan_v, out);
             collect_bsp_visible(back, shadow_root, basis, near, tan_h, tan_v, out);
@@ -438,7 +434,6 @@ fn draw_batch(
             vertices.as_ptr() as *const std::ffi::c_void,
             gl::STREAM_DRAW,
         );
-
         if let Some(tex_id) = texture {
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, tex_id);
@@ -447,7 +442,6 @@ fn draw_batch(
         } else {
             gl::Uniform1i(loc_use_tex, 0);
         }
-
         gl::DrawArrays(gl::TRIANGLES, 0, vertices.len() as i32);
     }
 }
@@ -458,11 +452,18 @@ fn batches_from_triangles(
 ) -> (HashMap<usize, (Arc<Texture>, Vec<GlVertex>)>, Vec<GlVertex>) {
     let mut textured: HashMap<usize, (Arc<Texture>, Vec<GlVertex>)> = HashMap::new();
     let mut untextured: Vec<GlVertex> = Vec::new();
-
-    for gt in tris {
-        if tri_is_opaque(gt) != opaque {
-            continue;
-        }
+    let mut order: Vec<&GlTriangle> = tris
+        .iter()
+        .filter(|gt| tri_is_opaque(gt) == opaque)
+        .collect();
+    if !opaque {
+        order.sort_by(|a, b| {
+            b.depth_key
+                .partial_cmp(&a.depth_key)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    for gt in order {
         let color = gt.color;
         let light = gt.light;
         let alpha_test = gt.alpha_test;
@@ -507,66 +508,59 @@ pub fn Render_frame() {
     }
     let tan_h = (width as f32 * 0.5) / focal;
     let tan_v = (height as f32 * 0.5) / focal;
-
-    let (near_cfg, _) = {
+    let near_plane = {
         let s = Engine_settings.lock().unwrap();
-        (s.near_plane, s.cull_backfaces)
+        s.near_plane
     };
-    let near_plane = near_cfg.max(0.05);
-    let far_plane = {
-        let md = Camera.lock().unwrap().max_dist as f32;
-        if md > near_plane * 10.0 {
-            md
-        } else {
-            10000.0
-        }
-    };
-
-    let dyn_ranges = update_dynamic_visible(&basis, near_cfg, tan_h, tan_v);
-
+    if !near_plane.is_finite() || near_plane <= 0.0 {
+        return;
+    }
+    let dyn_ranges = update_dynamic_visible(&basis, near_plane, tan_h, tan_v);
     let mut all_gl_tris: Vec<GlTriangle> = Vec::new();
-
     {
         let dyn_buf = DYNAMIC_TRIS.lock().unwrap();
         let bsp_guard = BSP_ROOT.lock().unwrap();
-        let bsp_root = bsp_guard.as_ref().map(|b| b.as_ref());
+        let root = match bsp_guard.as_ref() {
+            Some(b) => b.as_ref(),
+            None => return,
+        };
+        let sprays_guard = SPRAYS.lock().unwrap();
         for &(start, end) in &dyn_ranges {
             for t in &dyn_buf[start..end] {
-                if !triangle_culled(t, &basis, near_cfg, tan_h, tan_v) {
-                    all_gl_tris.push(prepare_gl_triangle(t, bsp_root));
-                }
+                push_visible_triangle(
+                    t,
+                    &basis,
+                    near_plane,
+                    tan_h,
+                    tan_v,
+                    Some(root),
+                    &mut all_gl_tris,
+                );
             }
         }
-    }
-
-    {
-        let bsp_guard = BSP_ROOT.lock().unwrap();
-        if let Some(root) = bsp_guard.as_ref() {
-            collect_bsp_visible(
-                root,
-                root,
-                &basis,
-                near_cfg,
-                tan_h,
-                tan_v,
-                &mut all_gl_tris,
-            );
-        }
-    }
-
-    {
-        let bsp_guard = BSP_ROOT.lock().unwrap();
-        let bsp_root = bsp_guard.as_ref().map(|b| b.as_ref());
-        let sprays = SPRAYS.lock().unwrap();
-        for sp in sprays.iter() {
+        collect_bsp_visible(
+            root,
+            root,
+            &basis,
+            near_plane,
+            tan_h,
+            tan_v,
+            &mut all_gl_tris,
+        );
+        for sp in sprays_guard.iter() {
             for t in &sp.surface {
-                if !triangle_culled(t, &basis, near_cfg, tan_h, tan_v) {
-                    all_gl_tris.push(prepare_gl_triangle(t, bsp_root));
-                }
+                push_visible_triangle(
+                    t,
+                    &basis,
+                    near_plane,
+                    tan_h,
+                    tan_v,
+                    Some(root),
+                    &mut all_gl_tris,
+                );
             }
         }
     }
-
     let (vao, vbo, program, fbo) = {
         let mut state = GL_STATE.lock().unwrap();
         if !state.initialized {
@@ -575,7 +569,6 @@ pub fn Render_frame() {
                 gl::GenBuffers(1, &mut state.vbo);
                 gl::BindVertexArray(state.vao);
                 gl::BindBuffer(gl::ARRAY_BUFFER, state.vbo);
-
                 let stride = VERTEX_STRIDE;
                 let null = std::ptr::null();
                 gl::VertexAttribPointer(0, 3, gl::FLOAT, gl::FALSE, stride, null);
@@ -591,7 +584,6 @@ pub fn Render_frame() {
             }
             state.initialized = true;
         }
-
         if state.fbo == 0 || state.fbo_w != width || state.fbo_h != height {
             unsafe {
                 if state.fbo != 0 {
@@ -601,7 +593,6 @@ pub fn Render_frame() {
                 }
                 gl::GenFramebuffers(1, &mut state.fbo);
                 gl::BindFramebuffer(gl::FRAMEBUFFER, state.fbo);
-
                 gl::GenTextures(1, &mut state.fbo_color);
                 gl::BindTexture(gl::TEXTURE_2D, state.fbo_color);
                 gl::TexImage2D(
@@ -624,12 +615,11 @@ pub fn Render_frame() {
                     state.fbo_color,
                     0,
                 );
-
                 gl::GenRenderbuffers(1, &mut state.fbo_depth);
                 gl::BindRenderbuffer(gl::RENDERBUFFER, state.fbo_depth);
                 gl::RenderbufferStorage(
                     gl::RENDERBUFFER,
-                    gl::DEPTH_COMPONENT24,
+                    gl::DEPTH_COMPONENT32F,
                     width as i32,
                     height as i32,
                 );
@@ -639,13 +629,15 @@ pub fn Render_frame() {
                     gl::RENDERBUFFER,
                     state.fbo_depth,
                 );
-
+                let status = gl::CheckFramebufferStatus(gl::FRAMEBUFFER);
+                if status != gl::FRAMEBUFFER_COMPLETE {
+                    eprintln!("[render_opengl] framebuffer incomplete: 0x{:X}", status);
+                }
                 gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
                 state.fbo_w = width;
                 state.fbo_h = height;
             }
         }
-
         if state.needs_shader_compile {
             match link_program(&state.vertex_src, &state.fragment_src) {
                 Ok(prog) => {
@@ -664,27 +656,20 @@ pub fn Render_frame() {
         }
         (state.vao, state.vbo, state.program, state.fbo)
     };
-
     if program == 0 {
         return;
     }
-
-    let vp = build_view_proj(&basis, focal, width, height, near_plane, far_plane);
-    let vp_col = mat4_to_col_major(vp);
-
-    let (loc_view_proj, loc_tex, loc_use_tex) = unsafe {
+    let proj = build_proj_matrix(focal, width, height, near_plane);
+    let proj_col = mat4_to_col_major(proj);
+    let (loc_tex, loc_use_tex) = unsafe {
         gl::UseProgram(program);
-        let loc_vp =
-            gl::GetUniformLocation(program, b"u_view_proj\0".as_ptr() as *const GLchar);
-        let loc_tex =
-            gl::GetUniformLocation(program, b"u_texture\0".as_ptr() as *const GLchar);
+        let loc_proj = gl::GetUniformLocation(program, b"u_proj\0".as_ptr() as *const GLchar);
+        let loc_tex = gl::GetUniformLocation(program, b"u_texture\0".as_ptr() as *const GLchar);
         let loc_use_tex =
             gl::GetUniformLocation(program, b"u_use_texture\0".as_ptr() as *const GLchar);
-        gl::UniformMatrix4fv(loc_vp, 1, gl::FALSE, vp_col.as_ptr());
-        (loc_vp, loc_tex, loc_use_tex)
+        gl::UniformMatrix4fv(loc_proj, 1, gl::FALSE, proj_col.as_ptr());
+        (loc_tex, loc_use_tex)
     };
-    let _ = loc_view_proj;
-
     let empty_color = Empty_pixel.lock().unwrap().color;
     unsafe {
         gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
@@ -693,37 +678,32 @@ pub fn Render_frame() {
         gl::Disable(gl::STENCIL_TEST);
         gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
         gl::Enable(gl::DEPTH_TEST);
-        gl::DepthFunc(gl::LESS);
+        gl::DepthFunc(gl::GREATER);
         gl::DepthMask(gl::TRUE);
         gl::Disable(gl::BLEND);
         gl::Disable(gl::CULL_FACE);
-
         gl::ClearColor(
             empty_color[0] as f32 / 255.0,
             empty_color[1] as f32 / 255.0,
             empty_color[2] as f32 / 255.0,
             1.0,
         );
-        gl::ClearDepth(1.0);
+        gl::ClearDepth(0.0);
         gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
     }
-
     {
         let (textured, untextured) = batches_from_triangles(&all_gl_tris, true);
-
         unsafe {
             gl::Disable(gl::BLEND);
             gl::DepthMask(gl::TRUE);
             gl::UseProgram(program);
         }
-
         for (_key, (tex, verts)) in textured.iter() {
             let gl_tex = ensure_gl_texture(tex);
             draw_batch(verts, vao, vbo, Some(gl_tex), loc_tex, loc_use_tex);
         }
         draw_batch(&untextured, vao, vbo, None, loc_tex, loc_use_tex);
     }
-
     {
         let (textured, untextured) = batches_from_triangles(&all_gl_tris, false);
         if !textured.is_empty() || !untextured.is_empty() {
@@ -733,7 +713,6 @@ pub fn Render_frame() {
                 gl::DepthMask(gl::FALSE);
                 gl::UseProgram(program);
             }
-
             for (_key, (tex, verts)) in textured.iter() {
                 let gl_tex = ensure_gl_texture(tex);
                 draw_batch(verts, vao, vbo, Some(gl_tex), loc_tex, loc_use_tex);
@@ -741,7 +720,6 @@ pub fn Render_frame() {
             draw_batch(&untextured, vao, vbo, None, loc_tex, loc_use_tex);
         }
     }
-
     unsafe {
         let mut pixels = vec![0u8; width * height * 4];
         gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
@@ -754,7 +732,6 @@ pub fn Render_frame() {
             gl::UNSIGNED_BYTE,
             pixels.as_mut_ptr() as *mut std::ffi::c_void,
         );
-
         {
             let mut screen = Screen.lock().unwrap();
             for y in 0..height {
@@ -765,7 +742,6 @@ pub fn Render_frame() {
                 }
             }
         }
-
         gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
         gl::BindVertexArray(0);
         gl::BindBuffer(gl::ARRAY_BUFFER, 0);
