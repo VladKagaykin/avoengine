@@ -216,16 +216,28 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         let scaled_offset = (offset.0 * scale, offset.1 * scale);
                         let (align, offset_vec) = resolve_anchor(*anchor, scaled_offset);
 
+                        let max_width = (w as f32 * 0.8).max(100.0);
+
                         egui::Area::new(egui::Id::new(format!("text_{}", i)))
                             .anchor(align, offset_vec)
                             .show(ctx, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(text)
-                                            .color(text_color)
-                                            .font(font_id),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                ui.set_max_width(max_width);
+                                ui.with_layout(
+                                    egui::Layout::top_down(match anchor {
+                                        Anchor::TopLeft | Anchor::BottomLeft | Anchor::LeftCenter => egui::Align::Min,
+                                        Anchor::TopRight | Anchor::BottomRight | Anchor::RightCenter => egui::Align::Max,
+                                        _ => egui::Align::Center,
+                                    }),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(text)
+                                                    .color(text_color)
+                                                    .font(font_id),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Wrap),
+                                        );
+                                    },
                                 );
                             });
                     }
