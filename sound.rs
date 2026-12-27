@@ -191,13 +191,21 @@ fn compute_pan(
     cam_roll_rad: f32,
     src_pos: [f32; 3],
 ) -> f32 {
+    const CENTER: f32 = 0.5;
+
     let right = compute_camera_right(cam_yaw_rad, cam_pitch_rad, cam_roll_rad);
     let dx = src_pos[0] - cam_pos[0];
     let dy = src_pos[1] - cam_pos[1];
     let dz = src_pos[2] - cam_pos[2];
     let len = (dx * dx + dy * dy + dz * dz).sqrt();
-    if len < 1e-6 { return 0.0; }
-    ((dx * right[0] + dy * right[1] + dz * right[2]) / len).clamp(-1.0, 1.0)
+
+    if len < 1e-2 {
+        return CENTER;
+    }
+
+    let signed = ((dx * right[0] + dy * right[1] + dz * right[2]) / len).clamp(-1.0, 1.0);
+
+    CENTER + 0.5 * signed
 }
 
 pub fn Play_sound() {
