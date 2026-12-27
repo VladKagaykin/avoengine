@@ -34,6 +34,7 @@ pub enum GuiElement {
         size: f32,
         anchor: Anchor,
         offset: (f32, f32),
+        max_width: Option<f32>,
     },
     Button {
         id: String,
@@ -51,6 +52,7 @@ pub enum GuiElement {
         anchor: Anchor,
         offset: (f32, f32),
         hover_offset: Option<(f32, f32)>,
+        hover_effects: Vec<HoverEffect>,
     },
     Slider {
         id: String,
@@ -206,6 +208,7 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         size,
                         anchor,
                         offset,
+                        max_width,
                     } => {
                         let text = format_text(template, &objects);
                         let text_color = egui::Color32::from_rgba_unmultiplied(
@@ -215,8 +218,7 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         let font_id = egui::FontId::new(px_size, font_family(font));
                         let scaled_offset = (offset.0 * scale, offset.1 * scale);
                         let (align, offset_vec) = resolve_anchor(*anchor, scaled_offset);
-
-                        let max_width = (w as f32 * 0.8).max(100.0);
+                        let max_width = max_width.map(|mw| mw * scale).unwrap_or((w as f32 * 0.8).max(100.0));
 
                         egui::Area::new(egui::Id::new(format!("text_{}", i)))
                             .anchor(align, offset_vec)
@@ -485,6 +487,7 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         anchor,
                         offset,
                         hover_offset,
+                        hover_effects,
                     } => {
                         let scaled_size = (size.0 * scale, size.1 * scale);
                         let scaled_offset = (offset.0 * scale, offset.1 * scale);
@@ -493,14 +496,12 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         let is_hovered = ctx
                             .pointer_hover_pos()
                             .map_or(false, |p| base_rect.contains(p));
-
                         let raw_hover = hover_offset.unwrap_or((0.0, 0.0));
                         let target_delta = if is_hovered {
                             (raw_hover.0 * scale, raw_hover.1 * scale)
                         } else {
                             (0.0, 0.0)
                         };
-
                         let slide = {
                             let mut state = IMAGE_SLIDE_STATE.lock().unwrap();
                             let cur = state.entry(path.clone()).or_insert((0.0, 0.0));
@@ -514,7 +515,6 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                             }
                             *cur
                         };
-
                         let final_offset = (
                             offset.0 * scale + slide.0,
                             offset.1 * scale + slide.1,
@@ -522,7 +522,6 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                         let (align, offset_vec) = resolve_anchor(*anchor, final_offset);
                         let texture = load_texture(ctx, path);
                         let size_vec = egui::Vec2::new(size.0 * scale, size.1 * scale);
-
                         egui::Area::new(egui::Id::new(format!("img_{}", i)))
                             .order(egui::Order::Foreground)
                             .anchor(align, offset_vec)
@@ -539,6 +538,84 @@ pub fn Update_gui(canvas: &mut Canvas<Window>, events: &[Event]) -> Vec<String> 
                                     egui::Color32::WHITE,
                                 );
                             });
+
+                        let has_submenu = hover_effects.iter().any(|e| matches!(e, HoverEffect::Submenu(_)));
+                        let extended_rect = if has_submenu {
+                            egui::Rect::from_min_max(
+                                egui::pos2(base_rect.left() - 320.0 * scale, base_rect.top()),
+                                base_rect.right_bottom(),
+                            )
+                        } else {
+                            base_rect
+                        };
+                        let pointer_in_extended = ctx
+                            .pointer_hover_pos()
+                            .map_or(false, |p| extended_rect.contains(p));
+
+                        if (is_hovered || pointer_in_extended) && has_submenu {
+                            if let Some(items) = hover_effects.iter().find_map(|e| {
+                                if let HoverEffect::Submenu(items) = e {
+                                    Some(items)
+                                } else {
+                                    None
+                                }
+                            }) {
+                                let base_x = base_rect.left() - 310.0 * scale;
+                                let mut y = base_rect.top();
+                                for (sub_label, action_id) in items {
+                                    let sub_pos = egui::pos2(base_x, y);
+                                    let mut sub_clicked = false;
+                                    let mut sub_bottom = y;
+                                    egui::Area::new(egui::Id::new(format!(
+                                        "sub_img_{}_{}",
+                                        i, action_id
+                                    )))
+                                    .fixed_pos(sub_pos)
+                                    .show(ctx, |ui| {
+                                        let font_id = egui::FontId::new(22.0 * scale, egui::FontFamily::Proportional);
+                                        // Используем layout для корректной поддержки переносов строк (\n)
+                                        let galley = ui.painter().layout(
+                                            sub_label.clone(),
+                                            font_id.clone(),
+                                            egui::Color32::WHITE,
+                                            280.0 * scale,
+                                        );
+                                        let sub_size = egui::vec2(300.0 * scale, galley.size().y + 10.0 * scale);
+                                        let (rect, response) = ui.allocate_exact_size(sub_size, egui::Sense::click());
+                                        let sub_color = if response.hovered() {
+                                            egui::Color32::from_rgb(255, 255, 0)
+                                        } else {
+                                            egui::Color32::WHITE
+                                        };
+                                        
+                                        let final_galley = if response.hovered() {
+                                            ui.painter().layout(
+                                                sub_label.clone(),
+                                                font_id,
+                                                sub_color,
+                                                280.0 * scale,
+                                            )
+                                        } else {
+                                            galley
+                                        };
+
+                                        ui.painter().galley(
+                                            egui::pos2(rect.left() + 10.0 * scale, rect.top() + 5.0 * scale),
+                                            final_galley,
+                                            sub_color,
+                                        );
+                                        if response.clicked() {
+                                            sub_clicked = true;
+                                        }
+                                        sub_bottom = rect.bottom();
+                                    });
+                                    if sub_clicked {
+                                        actions.push(action_id.clone());
+                                    }
+                                    y = sub_bottom + 4.0 * scale;
+                                }
+                            }
+                        }
                     }
                     GuiElement::Slider {
                         id,
