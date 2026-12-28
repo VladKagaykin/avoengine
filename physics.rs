@@ -25,6 +25,20 @@ pub static Physics_queue: Mutex<Vec<Dynamic_physics_components>> = Mutex::new(Ve
 
 pub static PHYSICS_BSP_ROOT: Mutex<Option<Box<render::BspNode>>> = Mutex::new(None);
 
+#[derive(Clone)]
+struct StaticMeshTri {
+    oid: u128,
+    v0: [f32; 3],
+    v1: [f32; 3],
+    v2: [f32; 3],
+    normal: [f32; 3],
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+static STATIC_MESH_TRIS: LazyLock<Mutex<Vec<StaticMeshTri>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
 pub static PHYSICS_OBJECT_RESISTANCES: LazyLock<Mutex<HashMap<u128, f32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -589,6 +603,40 @@ fn to_draw_components(p: &super::Physics_components, id: usize) -> super::Draw_c
     }
 }
 
+fn build_static_mesh_tris(scene: &[super::Physics_components]) -> Vec<StaticMeshTri> {
+    let mut out = Vec::new();
+    for (idx, p) in scene.iter().enumerate() {
+        if !p.properties.get("collision").map(|v| v == "1").unwrap_or(false) {
+            continue;
+        }
+        let draw = to_draw_components(p, idx);
+        let tris = render::triangulation(vec![draw]);
+        let oid = idx as u128;
+        for t in tris {
+            let v0 = [t.vertices[0], t.vertices[1], t.vertices[2]];
+            let v1 = [t.vertices[3], t.vertices[4], t.vertices[5]];
+            let v2 = [t.vertices[6], t.vertices[7], t.vertices[8]];
+            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+            let n = cross(e1, e2);
+            let len = length(n);
+            let normal = if len > 1e-8 { [n[0] / len, n[1] / len, n[2] / len] } else { [0.0, 1.0, 0.0] };
+            let min = [
+                v0[0].min(v1[0]).min(v2[0]),
+                v0[1].min(v1[1]).min(v2[1]),
+                v0[2].min(v1[2]).min(v2[2]),
+            ];
+            let max = [
+                v0[0].max(v1[0]).max(v2[0]),
+                v0[1].max(v1[1]).max(v2[1]),
+                v0[2].max(v1[2]).max(v2[2]),
+            ];
+            out.push(StaticMeshTri { oid, v0, v1, v2, normal, min, max });
+        }
+    }
+    out
+}
+
 pub fn Bake_physics_scene() {
     let scene = super::Physics_scene.lock().unwrap().clone();
     let draw_components: Vec<super::Draw_components> = scene.iter()
@@ -599,6 +647,7 @@ pub fn Bake_physics_scene() {
     let triangles = render::triangulation(draw_components);
     let tree = render::build_bsp(triangles, 0);
     *PHYSICS_BSP_ROOT.lock().unwrap() = Some(Box::new(tree));
+    *STATIC_MESH_TRIS.lock().unwrap() = build_static_mesh_tris(&scene);
 
     let mut resistances = HashMap::new();
     let mut bounces = HashMap::new();
@@ -620,6 +669,30 @@ pub fn Bake_physics_scene() {
     *PHYSICS_OBJECT_BOUNCES.lock().unwrap() = bounces;
 
     println!("[Physics] Created physics BSP tree");
+}
+
+#[inline]
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn length(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
 }
 
 fn ray_triangle_intersect(
@@ -824,6 +897,302 @@ fn compute_world_aabb(obj: &Dynamic_physics_components) -> ([f32; 3], [f32; 3]) 
     (mn, mx)
 }
 
+fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = sub(b, a);
+    let ac = sub(c, a);
+    let ap = sub(p, a);
+
+    let d1 = dot(ab, ap);
+    let d2 = dot(ac, ap);
+    if d1 <= 0.0 && d2 <= 0.0 { return a; }
+
+    let bp = sub(p, b);
+    let d3 = dot(ab, bp);
+    let d4 = dot(ac, bp);
+    if d3 >= 0.0 && d4 <= d3 { return b; }
+
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [a[0] + ab[0] * v, a[1] + ab[1] * v, a[2] + ab[2] * v];
+    }
+
+    let cp = sub(p, c);
+    let d5 = dot(ab, cp);
+    let d6 = dot(ac, cp);
+    if d6 >= 0.0 && d5 <= d6 { return c; }
+
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [a[0] + ac[0] * w, a[1] + ac[1] * w, a[2] + ac[2] * w];
+    }
+
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w];
+    }
+
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [
+        a[0] + ab[0] * v + ac[0] * w,
+        a[1] + ab[1] * v + ac[1] * w,
+        a[2] + ab[2] * v + ac[2] * w,
+    ]
+}
+
+fn sat_overlap_on_axis(
+    axis: [f32; 3],
+    a0: [f32; 3], a1: [f32; 3], a2: [f32; 3],
+    b0: [f32; 3], b1: [f32; 3], b2: [f32; 3],
+) -> Option<f32> {
+    let len = length(axis);
+    if len < 1e-7 { return Some(f32::INFINITY); }
+    let n = [axis[0] / len, axis[1] / len, axis[2] / len];
+
+    let pa0 = dot(a0, n); let pa1 = dot(a1, n); let pa2 = dot(a2, n);
+    let min_a = pa0.min(pa1).min(pa2);
+    let max_a = pa0.max(pa1).max(pa2);
+
+    let pb0 = dot(b0, n); let pb1 = dot(b1, n); let pb2 = dot(b2, n);
+    let min_b = pb0.min(pb1).min(pb2);
+    let max_b = pb0.max(pb1).max(pb2);
+
+    let overlap = max_a.min(max_b) - min_a.max(min_b);
+    if overlap <= 0.0 { None } else { Some(overlap) }
+}
+
+fn tri_tri_mtv(
+    a0: [f32; 3], a1: [f32; 3], a2: [f32; 3],
+    tri: &StaticMeshTri,
+) -> Option<([f32; 3], f32)> {
+    let ea0 = sub(a1, a0);
+    let ea1 = sub(a2, a1);
+    let ea2 = sub(a0, a2);
+
+    let eb0 = sub(tri.v1, tri.v0);
+    let eb1 = sub(tri.v2, tri.v1);
+    let eb2 = sub(tri.v0, tri.v2);
+
+    let na = cross(ea0, ea1);
+    let nb = tri.normal;
+
+    let mut axes: Vec<[f32; 3]> = Vec::with_capacity(11);
+    axes.push(na);
+    axes.push(nb);
+    for ea in [ea0, ea1, ea2] {
+        for eb in [eb0, eb1, eb2] {
+            axes.push(cross(ea, eb));
+        }
+    }
+
+    let center_a = [(a0[0] + a1[0] + a2[0]) / 3.0, (a0[1] + a1[1] + a2[1]) / 3.0, (a0[2] + a1[2] + a2[2]) / 3.0];
+    let center_b = [(tri.v0[0] + tri.v1[0] + tri.v2[0]) / 3.0, (tri.v0[1] + tri.v1[1] + tri.v2[1]) / 3.0, (tri.v0[2] + tri.v1[2] + tri.v2[2]) / 3.0];
+    let ab_dir = sub(center_a, center_b);
+
+    let mut min_depth = f32::INFINITY;
+    let mut best_axis = nb;
+
+    for ax in axes {
+        let len = length(ax);
+        if len < 1e-7 { continue; }
+        let mut n = [ax[0] / len, ax[1] / len, ax[2] / len];
+        let Some(ov) = sat_overlap_on_axis(n, a0, a1, a2, tri.v0, tri.v1, tri.v2) else {
+            return None;
+        };
+        if dot(n, ab_dir) < 0.0 {
+            n = [-n[0], -n[1], -n[2]];
+        }
+        if ov < min_depth {
+            min_depth = ov;
+            best_axis = n;
+        }
+    }
+
+    if min_depth.is_finite() {
+        Some((best_axis, min_depth))
+    } else {
+        None
+    }
+}
+
+fn push_out_by_mesh(
+    obj: &mut Dynamic_physics_components,
+    static_tris: &[StaticMeshTri],
+    bounces: &HashMap<u128, f32>,
+) {
+    const MAX_ITERATIONS: u32 = 2;
+    const PUSH_GAIN: f32 = 0.05;      
+    const MAX_PUSH_STEP: f32 = 0.02; 
+    const MIN_DEPTH: f32 = 1e-4;
+    if obj.vertices.len() < 9 || static_tris.is_empty() {
+        return;
+    }
+
+    for _ in 0..MAX_ITERATIONS {
+        let (obj_min, obj_max) = compute_world_aabb(obj);
+        let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
+        let rot = if has_rot { Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll)) } else { None };
+
+        let mut push_vec = [0.0f32; 3];
+        let mut max_depth = 0.0f32;
+        let mut hit_oid: Option<u128> = None;
+        let mut hit_normal = [0.0f32; 3];
+
+        for chunk in obj.vertices.chunks_exact(9) {
+            let mut a0 = [chunk[0], chunk[1], chunk[2]];
+            let mut a1 = [chunk[3], chunk[4], chunk[5]];
+            let mut a2 = [chunk[6], chunk[7], chunk[8]];
+            if let Some(rm) = &rot {
+                a0 = apply_rotation(rm, a0);
+                a1 = apply_rotation(rm, a1);
+                a2 = apply_rotation(rm, a2);
+            }
+            a0 = [a0[0] + obj.x, a0[1] + obj.y, a0[2] + obj.z];
+            a1 = [a1[0] + obj.x, a1[1] + obj.y, a1[2] + obj.z];
+            a2 = [a2[0] + obj.x, a2[1] + obj.y, a2[2] + obj.z];
+
+            let t_min = [a0[0].min(a1[0]).min(a2[0]), a0[1].min(a1[1]).min(a2[1]), a0[2].min(a1[2]).min(a2[2])];
+            let t_max = [a0[0].max(a1[0]).max(a2[0]), a0[1].max(a1[1]).max(a2[1]), a0[2].max(a1[2]).max(a2[2])];
+
+            for st in static_tris {
+                if t_max[0] < st.min[0] || t_min[0] > st.max[0]
+                    || t_max[1] < st.min[1] || t_min[1] > st.max[1]
+                    || t_max[2] < st.min[2] || t_min[2] > st.max[2]
+                {
+                    continue;
+                }
+
+                if let Some((axis, depth)) = tri_tri_mtv(a0, a1, a2, st) {
+                    let v = [axis[0] * depth, axis[1] * depth, axis[2] * depth];
+                    if depth > max_depth {
+                        max_depth = depth;
+                        push_vec = v;
+                        hit_oid = Some(st.oid);
+                        hit_normal = axis;
+                    }
+                }
+            }
+        }
+
+        if hit_oid.is_none() {
+            let center = [
+                (obj_min[0] + obj_max[0]) * 0.5,
+                (obj_min[1] + obj_max[1]) * 0.5,
+                (obj_min[2] + obj_max[2]) * 0.5,
+            ];
+            let radius = length(sub(obj_max, obj_min)) * 0.5;
+            for st in static_tris {
+                if obj_max[0] < st.min[0] || obj_min[0] > st.max[0]
+                    || obj_max[1] < st.min[1] || obj_min[1] > st.max[1]
+                    || obj_max[2] < st.min[2] || obj_min[2] > st.max[2]
+                {
+                    continue;
+                }
+                let cp = closest_point_on_triangle(center, st.v0, st.v1, st.v2);
+                let delta = sub(center, cp);
+                let dist = length(delta);
+                if dist < radius && dist > 1e-6 {
+                    let n = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
+                    let depth = radius - dist;
+                    if depth > max_depth {
+                        max_depth = depth;
+                        push_vec = [n[0] * depth, n[1] * depth, n[2] * depth];
+                        hit_oid = Some(st.oid);
+                        hit_normal = n;
+                    }
+                }
+            }
+        }
+
+        let Some(oid) = hit_oid else { break; };
+        let p_len = length(push_vec);
+        if p_len > MIN_DEPTH {
+            let dir = [push_vec[0] / p_len, push_vec[1] / p_len, push_vec[2] / p_len];
+            let step = (p_len * PUSH_GAIN).min(MAX_PUSH_STEP);
+            obj.x += dir[0] * step;
+            obj.y += dir[1] * step;
+            obj.z += dir[2] * step;
+        }
+        obj.Add_impact(oid);
+
+        let n_len = length(hit_normal);
+        if n_len > 1e-6 {
+            let n = [hit_normal[0] / n_len, hit_normal[1] / n_len, hit_normal[2] / n_len];
+            let surf_bounce = bounces.get(&oid).copied().unwrap_or(1.0).max(0.0);
+            let combined_bounce = obj.Get_bounce() * surf_bounce;
+
+            let mut normal_vel = 0.0f32;
+            for f in obj.force_vectors.iter_mut() {
+                let vn = dot(*f, n);
+                if vn < 0.0 {
+                    normal_vel += vn;
+                    f[0] -= vn * n[0];
+                    f[1] -= vn * n[1];
+                    f[2] -= vn * n[2];
+                }
+            }
+            if combined_bounce > 0.0 && normal_vel < -1e-6 {
+                let ref_mag = -normal_vel * combined_bounce;
+                obj.force_vectors.push([n[0] * ref_mag, n[1] * ref_mag, n[2] * ref_mag]);
+            }
+        }
+    }
+}
+
+fn depenetrate_object(
+    obj: &mut Dynamic_physics_components,
+    root: &render::BspNode,
+    rotated_verts: &[[f32; 3]],
+) {
+    const PROBE: f32 = 0.5;
+    const MARGIN: f32 = 0.01;
+    const ITERATIONS: u32 = 2;
+
+    let directions: [[f32; 3]; 6] = [
+        [ 1.0,  0.0,  0.0], [-1.0,  0.0,  0.0],
+        [ 0.0,  1.0,  0.0], [ 0.0, -1.0,  0.0],
+        [ 0.0,  0.0,  1.0], [ 0.0,  0.0, -1.0],
+    ];
+
+    for _ in 0..ITERATIONS {
+        let mut best: Option<(f32, [f32; 3])> = None;
+
+        for rv in rotated_verts {
+            let v_world = [rv[0] + obj.x, rv[1] + obj.y, rv[2] + obj.z];
+
+            for dir in &directions {
+                let d = [dir[0] * PROBE, dir[1] * PROBE, dir[2] * PROBE];
+                if let Some((hit, normal, _)) = raycast_bsp(root, v_world, d) {
+                    let dist = ((hit[0] - v_world[0]).powi(2)
+                              + (hit[1] - v_world[1]).powi(2)
+                              + (hit[2] - v_world[2]).powi(2)).sqrt();
+                    let dot_n = dir[0] * normal[0] + dir[1] * normal[1] + dir[2] * normal[2];
+
+                    if dot_n > 0.0 && dist < PROBE {
+                        let needed = dist + MARGIN;
+                        if best.map_or(true, |(bd, _)| needed > bd) {
+                            best = Some((needed, *dir));
+                        }
+                    }
+                }
+            }
+        }
+
+        match best {
+            Some((depth, dir)) => {
+                obj.x += dir[0] * depth;
+                obj.y += dir[1] * depth;
+                obj.z += dir[2] * depth;
+            }
+            None => break,
+        }
+    }
+}
+
 fn try_collide_axis(
     obj: &mut Dynamic_physics_components,
     root: &render::BspNode,
@@ -865,7 +1234,7 @@ fn try_collide_axis(
         return false;
     }
 
-    let move_by = delta.signum() * (min_t - 0.001).max(0.0);
+    let move_by = delta.signum() * (min_t - 0.01).max(0.0);
     match axis {
         0 => obj.x += move_by,
         1 => obj.y += move_by,
@@ -967,6 +1336,7 @@ pub fn Update_physics() {
     let dt = tick_ms / 1000.0;
 
     let bsp_guard = PHYSICS_BSP_ROOT.lock().unwrap();
+    let static_tris_guard = STATIC_MESH_TRIS.lock().unwrap();
     let resistances_guard = PHYSICS_OBJECT_RESISTANCES.lock().unwrap();
     let bounces_guard = PHYSICS_OBJECT_BOUNCES.lock().unwrap();
     let mut queue = Physics_queue.lock().unwrap();
@@ -1030,6 +1400,8 @@ pub fn Update_physics() {
             let root = bsp_guard.as_ref().unwrap();
             let rotated = compute_rotated_vertices(obj);
 
+            depenetrate_object(obj, root, &rotated);
+
             if delta[1].abs() > 1e-8 {
                 try_collide_axis(obj, root, &bounces_guard, 1, delta[1], &rotated);
             }
@@ -1039,6 +1411,8 @@ pub fn Update_physics() {
             if delta[2].abs() > 1e-8 {
                 try_collide_axis(obj, root, &bounces_guard, 2, delta[2], &rotated);
             }
+
+            push_out_by_mesh(obj, &static_tris_guard, &bounces_guard);
         } else {
             obj.x += delta[0];
             obj.y += delta[1];
@@ -1049,4 +1423,13 @@ pub fn Update_physics() {
     }
 
     resolve_dynamic_collisions(&mut queue);
+
+    if bsp_guard.is_some() {
+        for obj in queue.iter_mut() {
+            let collision = obj.properties.get("collision").map(|v| v == "1").unwrap_or(false);
+            if collision {
+                push_out_by_mesh(obj, &static_tris_guard, &bounces_guard);
+            }
+        }
+    }
 }
