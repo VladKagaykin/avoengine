@@ -46,6 +46,38 @@ void main() {
 }
 "#;
 
+fn debug_report(tris: &[GlTriangle], focal: f32, width: usize, height: usize, fbo: GLuint) {
+    use std::sync::atomic::{AtomicU64, Ordering as AO};
+    static FRAME: AtomicU64 = AtomicU64::new(0);
+    if FRAME.fetch_add(1, AO::Relaxed) % 60 != 0 { return; }
+
+    let (w, h) = (width as f32, height as f32);
+    let (mut degen, mut subpix) = (0usize, 0usize);
+    for gt in tris {
+        let s: [[f32; 2]; 3] = std::array::from_fn(|i| {
+            let p = gt.pos[i];
+            [w * 0.5 + p[0] / p[2] * focal, h * 0.5 - p[1] / p[2] * focal]
+        });
+        let a2 = (s[1][0]-s[0][0])*(s[2][1]-s[0][1]) - (s[2][0]-s[0][0])*(s[1][1]-s[0][1]);
+        if a2.abs() < 1e-6 { degen += 1; } else if a2.abs() < 2.0 { subpix += 1; }
+    }
+    eprintln!("[GL] tris={} degen={} subpixel={}", tris.len(), degen, subpix);
+
+    unsafe {
+        let mut d = vec![0f32; width * height];
+        gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+        gl::ReadPixels(0, 0, width as i32, height as i32, gl::DEPTH_COMPONENT, gl::FLOAT,
+                       d.as_mut_ptr() as *mut std::ffi::c_void);
+        let nz = d.iter().filter(|&&v| v > 0.0).count();
+        eprintln!("[GL] depth nonzero={}/{}", nz, width * height);
+        loop {
+            let e = gl::GetError();
+            if e == gl::NO_ERROR { break; }
+            eprintln!("[GL] error 0x{:X}", e);
+        }
+    }
+}
+
 struct GlState {
     initialized: bool,
     vao: GLuint,
@@ -485,6 +517,62 @@ fn batches_from_triangles(
     (textured, untextured)
 }
 
+fn draw_transparent_sorted(
+    tris: &[GlTriangle],
+    program: GLuint,
+    vao: GLuint,
+    vbo: GLuint,
+    loc_tex: GLint,
+    loc_use_tex: GLint,
+) {
+    let mut order: Vec<&GlTriangle> = tris.iter().filter(|gt| !tri_is_opaque(gt)).collect();
+    if order.is_empty() {
+        return;
+    }
+    order.sort_by(|a, b| {
+        b.depth_key
+            .partial_cmp(&a.depth_key)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    unsafe {
+        gl::UseProgram(program);
+        gl::Enable(gl::BLEND);
+        gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
+        gl::DepthMask(gl::TRUE);
+    }
+
+    let mut batch: Vec<GlVertex> = Vec::new();
+    let mut cur_key: Option<usize> = None;
+    let mut cur_tex: Option<GLuint> = None;
+    let mut started = false;
+
+    for gt in order {
+        let key = gt.texture.as_ref().map(|t| Arc::as_ptr(t) as usize);
+        if !started || key != cur_key {
+            if !batch.is_empty() {
+                draw_batch(&batch, vao, vbo, cur_tex, loc_tex, loc_use_tex);
+                batch.clear();
+            }
+            cur_key = key;
+            cur_tex = gt.texture.as_ref().map(|t| ensure_gl_texture(t));
+            started = true;
+        }
+        for i in 0..3 {
+            batch.push(GlVertex {
+                pos: gt.pos[i],
+                uv: gt.uv[i],
+                color: gt.color,
+                light: gt.light,
+                alpha_test: gt.alpha_test,
+            });
+        }
+    }
+    if !batch.is_empty() {
+        draw_batch(&batch, vao, vbo, cur_tex, loc_tex, loc_use_tex);
+    }
+}
+
 pub fn Render_frame() {
     super::window::Make_gl_current();
     let basis = compute_camera_basis();
@@ -508,9 +596,9 @@ pub fn Render_frame() {
     }
     let tan_h = (width as f32 * 0.5) / focal;
     let tan_v = (height as f32 * 0.5) / focal;
-    let near_plane = {
+    let (near_plane, cull_backfaces) = {
         let s = Engine_settings.lock().unwrap();
-        s.near_plane
+        (s.near_plane, s.cull_backfaces)
     };
     if !near_plane.is_finite() || near_plane <= 0.0 {
         return;
@@ -659,6 +747,7 @@ pub fn Render_frame() {
     if program == 0 {
         return;
     }
+    // debug_report(&all_gl_tris, focal, width, height, fbo);
     let proj = build_proj_matrix(focal, width, height, near_plane);
     let proj_col = mat4_to_col_major(proj);
     let (loc_tex, loc_use_tex) = unsafe {
@@ -681,7 +770,15 @@ pub fn Render_frame() {
         gl::DepthFunc(gl::GREATER);
         gl::DepthMask(gl::TRUE);
         gl::Disable(gl::BLEND);
-        gl::Disable(gl::CULL_FACE);
+
+        if cull_backfaces {
+            gl::Enable(gl::CULL_FACE);
+            gl::CullFace(gl::BACK);
+            gl::FrontFace(gl::CCW);
+        } else {
+            gl::Disable(gl::CULL_FACE);
+        }
+
         gl::ClearColor(
             empty_color[0] as f32 / 255.0,
             empty_color[1] as f32 / 255.0,
@@ -705,21 +802,10 @@ pub fn Render_frame() {
         draw_batch(&untextured, vao, vbo, None, loc_tex, loc_use_tex);
     }
     {
-        let (textured, untextured) = batches_from_triangles(&all_gl_tris, false);
-        if !textured.is_empty() || !untextured.is_empty() {
-            unsafe {
-                gl::Enable(gl::BLEND);
-                gl::BlendFunc(gl::SRC_ALPHA, gl::ONE_MINUS_SRC_ALPHA);
-                gl::DepthMask(gl::FALSE);
-                gl::UseProgram(program);
-            }
-            for (_key, (tex, verts)) in textured.iter() {
-                let gl_tex = ensure_gl_texture(tex);
-                draw_batch(verts, vao, vbo, Some(gl_tex), loc_tex, loc_use_tex);
-            }
-            draw_batch(&untextured, vao, vbo, None, loc_tex, loc_use_tex);
-        }
+        draw_transparent_sorted(&all_gl_tris, program, vao, vbo, loc_tex, loc_use_tex);
     }
+    // let op = all_gl_tris.iter().filter(|t| tri_is_opaque(t)).count();
+    // eprintln!("[GL] opaque={} transparent={}", op, all_gl_tris.len() - op);
     unsafe {
         let mut pixels = vec![0u8; width * height * 4];
         gl::PixelStorei(gl::PACK_ALIGNMENT, 1);

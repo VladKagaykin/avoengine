@@ -117,10 +117,16 @@ pub fn Create_window() {
 pub fn Make_gl_current() {
     SDL.with(|c| {
         let guard = c.borrow();
-        if let Some(state) = guard.as_ref() {
-            if let Some(gl_ctx) = state.gl_ctx.as_ref() {
-                let _ = state.canvas.window().gl_make_current(gl_ctx);
-            }
+        let state = match guard.as_ref() {
+            Some(s) => s,
+            None => { eprintln!("[Window] SDL отсутствует на этом потоке"); return; }
+        };
+        let gl_ctx = match state.gl_ctx.as_ref() {
+            Some(c) => c,
+            None => { eprintln!("[Window] gl_ctx = None"); return; }
+        };
+        if let Err(e) = state.canvas.window().gl_make_current(gl_ctx) {
+            eprintln!("[Window] gl_make_current FAILED: {}", e);
         }
     });
 }
