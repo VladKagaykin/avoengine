@@ -225,12 +225,32 @@ pub fn Get_pressed_keys() -> Vec<i32> {
 
         drain_into_delta(&mut state.event_pump, state.is_captured);
 
-        state.event_pump
+        let mut keys: Vec<i32> = state
+            .event_pump
             .keyboard_state()
             .scancodes()
             .filter(|&(_sc, pressed)| pressed)
             .map(|(sc, _)| sc as i32)
-            .collect()
+            .collect();
+
+        let mouse = state.event_pump.mouse_state();
+        if mouse.left() {
+            keys.push(-1);
+        }
+        if mouse.middle() {
+            keys.push(-2);
+        }
+        if mouse.right() {
+            keys.push(-3);
+        }
+        if mouse.x1() {
+            keys.push(-4);
+        }
+        if mouse.x2() {
+            keys.push(-5);
+        }
+
+        keys
     })
 }
 
