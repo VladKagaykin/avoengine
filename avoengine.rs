@@ -161,20 +161,18 @@ pub struct Sound_components{
 }
 pub static Sounds: Mutex<Vec<Sound_components>> = Mutex::new(Vec::new());
 //структура для частиц
-// #[derive(Clone)]
-// pub struct Particle{
-//     pub texture_path: String,
-//     pub x: f32,
-//     pub y: f32,
-//     pub z: f32,
-//     pub vertices: [f32; 8],
-//     pub RGBA_color: [u8; 4],
-//     pub force_vectors: Vec<[f32;4]>, //поворот, сила, затухание в процентах(каждый тик сила умножается на затухание, затухание написано через 0....)
-//     pub ticks: i128, //количество тиков, на протяжении которого частица равномерно исчезает
-//     pub properties: HashMap<String, String>,
-//     pub special_name: String
-// }
-// pub static Particles: Mutex<Vec<Particle>> = Mutex::new(Vec::new());
+#[derive(Clone)]
+pub struct Particle{
+    pub texture_path: String,
+    pub vertices: [f32; 8],
+    pub RGBA_color: [u8; 4],
+    pub ticks: i128, //количество тиков, на протяжении которого частица равномерно исчезает
+    pub properties: HashMap<String, String>
+}
+pub static Particles: Mutex<Vec<(Particle, [f32;3], Vec<[f32;4]>, i128)>> = Mutex::new(Vec::new()); //частица, координаты(xyz), 
+// действующие вектора(поворот, сила, затухание в процентах(каждый тик сила умножается на затухание, затухание написано через 0....)), 
+// сколько тиков уже прошло
+
 //создание пустого экрана
 pub fn Setup_window_screen(width: &i128, height: &i128) {
     //создание времменного экрана нужного размера и сразу заполнение пустыми пикселями

@@ -37,7 +37,7 @@ pub struct Texture {
 pub static TEXTURE_CACHE: LazyLock<Mutex<HashMap<String, Arc<Texture>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn load_texture(path: &str) -> Option<Arc<Texture>> {
+pub fn load_texture(path: &str) -> Option<Arc<Texture>> {
     let mut cache = TEXTURE_CACHE.lock().unwrap();
     if let Some(t) = cache.get(path) { return Some(Arc::clone(t)); }
     let img = image::open(path).ok()?.to_rgba8();
@@ -1478,41 +1478,48 @@ pub struct Gpu_light {
 }
 
 pub fn Collect_gpu_lights() -> (Vec<Gpu_light>, [f32; 3]) {
-    let mut src: Vec<super::Light_components> = super::Static_light.lock().unwrap().clone();
+    let mut src = super::Static_light.lock().unwrap().clone();
     src.extend(super::Light_queue.lock().unwrap().iter().cloned());
-    let (cam_pos, ambient) = {
+
+    let ambient = {
         let cam = super::Camera.lock().unwrap();
-        ([cam.camera_x, cam.camera_y, cam.camera_z], cam.ambient_light)
+        cam.ambient_light
     };
-    let mut keyed: Vec<(f32, Gpu_light)> = Vec::with_capacity(src.len());
+
+    let mut lights = Vec::with_capacity(src.len());
+
     for l in &src {
-        let dx = l.light_x - cam_pos[0];
-        let dy = l.light_y - cam_pos[1];
-        let dz = l.light_z - cam_pos[2];
-        let dist_sq = dx * dx + dy * dy + dz * dz;
-        let priority = l.light_power / (1.0 + dist_sq * 0.01);
         let pitch = l.light_pitch.to_radians();
         let yaw = l.light_yaw.to_radians();
-        let dir = [pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos()];
+        let dir = [
+            pitch.cos() * yaw.sin(),
+            pitch.sin(),
+            pitch.cos() * yaw.cos(),
+        ];
         let is_spot = l.light_cone_angle > 0.0 && l.light_cone_angle < 360.0;
-        let cos_cone = if is_spot { l.light_cone_angle.to_radians().cos() } else { -1.0 };
-        keyed.push((
-            priority,
-            Gpu_light {
-                pos_power: [l.light_x, l.light_y, l.light_z, l.light_power],
-                color_cone: [
-                    l.light_RGB_color[0] as f32 / 255.0,
-                    l.light_RGB_color[1] as f32 / 255.0,
-                    l.light_RGB_color[2] as f32 / 255.0,
-                    cos_cone,
-                ],
-                dir_flags: [dir[0], dir[1], dir[2], if is_spot { 1.0 } else { 0.0 }],
-            },
-        ));
+        let cos_cone = if is_spot {
+            l.light_cone_angle.to_radians().cos()
+        } else {
+            -1.0
+        };
+
+        lights.push(Gpu_light {
+            pos_power: [l.light_x, l.light_y, l.light_z, l.light_power],
+            color_cone: [
+                l.light_RGB_color[0] as f32 / 255.0,
+                l.light_RGB_color[1] as f32 / 255.0,
+                l.light_RGB_color[2] as f32 / 255.0,
+                cos_cone,
+            ],
+            dir_flags: [
+                dir[0],
+                dir[1],
+                dir[2],
+                if is_spot { 1.0 } else { 0.0 },
+            ],
+        });
     }
-    keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    keyed.truncate(MAX_GPU_LIGHTS);
-    let lights: Vec<Gpu_light> = keyed.into_iter().map(|(_, l)| l).collect();
+
     (
         lights,
         [
@@ -1525,14 +1532,18 @@ pub fn Collect_gpu_lights() -> (Vec<Gpu_light>, [f32; 3]) {
 
 fn compute_signature(obj: &Dynamic_components) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
+
     for v in [obj.x, obj.y, obj.z, obj.pitch, obj.yaw, obj.roll] {
         h ^= v.to_bits() as u64;
         h = h.wrapping_mul(0x100000001b3);
     }
+
     h ^= u32::from_le_bytes(obj.RGBA_color) as u64;
     h = h.wrapping_mul(0x100000001b3);
+
     h ^= USE_OPENGL.load(Ordering::Relaxed) as u64;
     h = h.wrapping_mul(0x100000001b3);
+
     h
 }
 
@@ -1542,8 +1553,13 @@ fn transform_object_into_buffer(
     tick: u128,
     tick_ms: f32,
 ) {
-    let baked = match &obj.baked { Some(b) => b, None => return };
+    let baked = match &obj.baked {
+        Some(b) => b,
+        None => return,
+    };
+
     let gpu_lighting = USE_OPENGL.load(Ordering::Relaxed);
+
     let (skin_mats, has_skin) = if baked.has_skin {
         match obj.Get_skeleton() {
             Some(s) if !s.bones.is_empty() => {
@@ -1558,56 +1574,78 @@ fn transform_object_into_buffer(
     } else {
         (Vec::new(), false)
     };
+
     let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
-    let rot_mat = if has_rot { Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll)) } else { None };
+    let rot_mat = if has_rot {
+        Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll))
+    } else {
+        None
+    };
+
     let verts_src = &baked.base_vertices;
     let ji = &baked.joint_indices;
     let jw = &baked.joint_weights;
     let range_start = baked.buffer_offset;
     let range_end = range_start + baked.tri_count;
     let rgba = obj.RGBA_color;
+
     let light_rgb = if gpu_lighting {
         [255, 255, 255]
     } else {
         let static_light = get_static_light_at([obj.x, obj.y, obj.z]);
-        let dyn_light = calculate_dynamic_light_at([obj.x, obj.y, obj.z], [0.0, 1.0, 0.0], None);
+        let dyn_light =
+            calculate_dynamic_light_at([obj.x, obj.y, obj.z], [0.0, 1.0, 0.0], None);
         combine_light(static_light, dyn_light)
     };
+
     for (local_t, tri) in buf[range_start..range_end].iter_mut().enumerate() {
         let base = local_t * 9;
+
         for v in 0..3 {
             let vi = local_t * 3 + v;
             let px = verts_src[base + v * 3];
             let py = verts_src[base + v * 3 + 1];
             let pz = verts_src[base + v * 3 + 2];
+
             let (sx, sy, sz) = if has_skin && vi < ji.len() && vi < jw.len() {
                 let idx = &ji[vi];
                 let w = &jw[vi];
                 let mut acc = [0.0f32; 3];
+
                 for k in 0..4 {
                     let wk = w[k];
-                    if wk <= 0.0 { continue; }
+                    if wk <= 0.0 {
+                        continue;
+                    }
+
                     let joint = idx[k] as usize;
-                    if joint >= skin_mats.len() { continue; }
+                    if joint >= skin_mats.len() {
+                        continue;
+                    }
+
                     let p = gltf_parser::mat4_apply(skin_mats[joint], [px, py, pz]);
                     acc[0] += p[0] * wk;
                     acc[1] += p[1] * wk;
                     acc[2] += p[2] * wk;
                 }
+
                 (acc[0], acc[1], acc[2])
             } else {
                 (px, py, pz)
             };
+
             let (rx, ry, rz) = if let Some(rm) = &rot_mat {
                 let r = apply_rotation(rm, [sx, sy, sz]);
                 (r[0], r[1], r[2])
             } else {
                 (sx, sy, sz)
             };
+
             tri.vertices[v * 3] = rx + obj.x;
             tri.vertices[v * 3 + 1] = ry + obj.y;
             tri.vertices[v * 3 + 2] = rz + obj.z;
         }
+
         tri.RGBA_color = [
             (rgba[0] as u32 * light_rgb[0] as u32 / 255) as u8,
             (rgba[1] as u32 * light_rgb[1] as u32 / 255) as u8,
