@@ -94,9 +94,9 @@ fn direction_from_yaw_pitch(yaw_deg: f32, pitch_deg: f32) -> [f32; 3] {
     let yaw_rad = yaw_deg.to_radians();
     let pitch_rad = pitch_deg.to_radians();
     [
-        pitch_rad.cos() * yaw_rad.sin(),
+        -pitch_rad.cos() * yaw_rad.sin(),
         pitch_rad.sin(),
-        pitch_rad.cos() * yaw_rad.cos(),
+        -pitch_rad.cos() * yaw_rad.cos(),
     ]
 }
 
@@ -290,11 +290,13 @@ fn ensure_gl_texture(tex: &Texture) -> GLuint {
 fn build_proj_matrix(focal: f32, width: usize, height: usize, near: f32) -> [[f32; 4]; 4] {
     let fx = focal / (width as f32 * 0.5);
     let fy = focal / (height as f32 * 0.5);
+    let far = 1000.0f32;
+    let nf = 1.0 / (near - far);
     [
         [fx, 0.0, 0.0, 0.0],
-        [0.0, -fy, 0.0, 0.0],
-        [0.0, 0.0, -1.0, 2.0 * near],
-        [0.0, 0.0, 1.0, 0.0],
+        [0.0, fy, 0.0, 0.0],
+        [0.0, 0.0, (far + near) * nf, 2.0 * far * near * nf],
+        [0.0, 0.0, -1.0, 0.0],
     ]
 }
 
@@ -513,12 +515,14 @@ fn intersect_near(
     uvb: [f32; 2],
     near: f32,
 ) -> ([f32; 3], [f32; 2]) {
-    let t = (near - a[2]) / (b[2] - a[2]);
+    let da = -a[2];
+    let db = -b[2];
+    let t = (near - da) / (db - da);
     (
         [
             a[0] + t * (b[0] - a[0]),
             a[1] + t * (b[1] - a[1]),
-            near,
+            -near,
         ],
         [
             uva[0] + t * (uvb[0] - uva[0]),
@@ -571,7 +575,7 @@ fn push_visible_triangle(
     let uv0 = [tri.uvs[0], tri.uvs[1]];
     let uv1 = [tri.uvs[2], tri.uvs[3]];
     let uv2 = [tri.uvs[4], tri.uvs[5]];
-    if v0[2] > near && v1[2] > near && v2[2] > near {
+    if -v0[2] > near && -v1[2] > near && -v2[2] > near {
         out.push(GlTriangle {
             pos: [v0, v1, v2],
             uv: [uv0, uv1, uv2],
@@ -581,7 +585,7 @@ fn push_visible_triangle(
             alpha_test,
             voxel_range,
             texture: tri.texture.clone(),
-            depth_key: (v0[2] + v1[2] + v2[2]) / 3.0,
+            depth_key: (-v0[2] - v1[2] - v2[2]) / 3.0,
         });
         return;
     }
@@ -590,12 +594,12 @@ fn push_visible_triangle(
     for i in 0..3 {
         let (a, uva, wa) = src[i];
         let (b, uvb, wb) = src[(i + 1) % 3];
-        let a_in = a[2] > near;
-        let b_in = b[2] > near;
+        let a_in = -a[2] > near;
+        let b_in = -b[2] > near;
         if b_in {
             if !a_in {
                 let (cp, cuv) = intersect_near(a, b, uva, uvb, near);
-                let t = (near - a[2]) / (b[2] - a[2]);
+                let t = (-near - a[2]) / (b[2] - a[2]);
                 let cw = [
                     wa[0] + t * (wb[0] - wa[0]),
                     wa[1] + t * (wb[1] - wa[1]),
@@ -606,7 +610,7 @@ fn push_visible_triangle(
             poly.push((b, uvb, wb));
         } else if a_in {
             let (cp, cuv) = intersect_near(a, b, uva, uvb, near);
-            let t = (near - a[2]) / (b[2] - a[2]);
+            let t = (-near - a[2]) / (b[2] - a[2]);
             let cw = [
                 wa[0] + t * (wb[0] - wa[0]),
                 wa[1] + t * (wb[1] - wa[1]),
@@ -631,7 +635,7 @@ fn push_visible_triangle(
             alpha_test,
             voxel_range,
             texture: tri.texture.clone(),
-            depth_key: (a.0[2] + b.0[2] + c.0[2]) / 3.0,
+            depth_key: (-a.0[2] - b.0[2] - c.0[2]) / 3.0,
         });
     }
 }
@@ -650,7 +654,7 @@ fn push_particle_planes(
         if !v_center[0].is_finite() || !v_center[1].is_finite() || !v_center[2].is_finite() {
             continue;
         }
-        if v_center[2] <= near {
+        if -v_center[2] <= near {
             continue;
         }
         let v = particle.vertices;
@@ -693,7 +697,7 @@ fn push_particle_planes(
                 alpha_test: 0.0,
                 voxel_range,
                 texture: tex.clone(),
-                depth_key: v_center[2],
+                depth_key: -v_center[2],
             });
         }
     }
@@ -1192,7 +1196,7 @@ pub fn Render_frame() {
         gl::Disable(gl::STENCIL_TEST);
         gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
         gl::Enable(gl::DEPTH_TEST);
-        gl::DepthFunc(gl::GREATER);
+        gl::DepthFunc(gl::LESS);
         gl::DepthMask(gl::TRUE);
         gl::Disable(gl::BLEND);
         if cull_backfaces {
@@ -1208,7 +1212,7 @@ pub fn Render_frame() {
             empty_color[2] as f32 / 255.0,
             1.0,
         );
-        gl::ClearDepth(0.0);
+        gl::ClearDepth(1.0);
         gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
     }
     {
@@ -1250,7 +1254,7 @@ pub fn Render_frame() {
         {
             let mut screen = Screen.lock().unwrap();
             for y in 0..height {
-                let src_row = y * width * 4;
+                let src_row = (height - 1 - y) * width * 4;
                 for x in 0..width {
                     let s = src_row + x * 4;
                     screen[y][x].color = [pixels[s], pixels[s + 1], pixels[s + 2]];

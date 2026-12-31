@@ -494,7 +494,11 @@ pub fn calculate_dynamic_light_at(pos: [f32; 3], normal: [f32; 3], bsp_root: Opt
         if light.light_cone_angle > 0.0 && light.light_cone_angle < 360.0 {
             let pitch = light.light_pitch.to_radians();
             let yaw = light.light_yaw.to_radians();
-            let light_dir = [pitch.cos()*yaw.sin(), pitch.sin(), pitch.cos()*yaw.cos()];
+            let light_dir = [
+                -pitch.cos() * yaw.sin(),
+                pitch.sin(),
+                -pitch.cos() * yaw.cos(),
+            ];
             let to_light = [-dir[0], -dir[1], -dir[2]];
             let cos_a = dot(to_light, light_dir);
             let cone_rad = light.light_cone_angle.to_radians();
@@ -551,12 +555,12 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
         let pitch = cam.camera_pitch.to_radians();
         let roll = cam.camera_roll.to_radians();
         let forward = [
-            pitch.cos() * yaw.sin(),
+            -pitch.cos() * yaw.sin(),
             pitch.sin(),
-            pitch.cos() * yaw.cos(),
+            -pitch.cos() * yaw.cos(),
         ];
         let right_base = [yaw.cos(), 0.0, -yaw.sin()];
-        let up_base  = cross(forward, right_base);
+        let up_base = cross(right_base, forward);
         let vu = if roll.abs() > 1e-6 {
             let cr = roll.cos();
             let sr = roll.sin();
@@ -1169,46 +1173,72 @@ pub fn compute_camera_basis() -> CameraBasis {
     let pitch = cam.camera_pitch.to_radians();
     let roll = cam.camera_roll.to_radians();
     drop(cam);
-    let forward = [pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos()];
+    let forward = [
+        -pitch.cos() * yaw.sin(),
+        pitch.sin(),
+        -pitch.cos() * yaw.cos(),
+    ];
     let right_base = [yaw.cos(), 0.0, -yaw.sin()];
-    let up_base = cross(forward, right_base);
+    let up_base = cross(right_base, forward);
     let (right, up) = if roll.abs() > 1e-6 {
-        let cr = roll.cos(); let sr = roll.sin();
+        let cr = roll.cos();
+        let sr = roll.sin();
         (
-            [right_base[0]*cr + up_base[0]*sr, right_base[1]*cr + up_base[1]*sr, right_base[2]*cr + up_base[2]*sr],
-            [up_base[0]*cr - right_base[0]*sr, up_base[1]*cr - right_base[1]*sr, up_base[2]*cr - right_base[2]*sr],
+            [
+                right_base[0] * cr + up_base[0] * sr,
+                right_base[1] * cr + up_base[1] * sr,
+                right_base[2] * cr + up_base[2] * sr,
+            ],
+            [
+                up_base[0] * cr - right_base[0] * sr,
+                up_base[1] * cr - right_base[1] * sr,
+                up_base[2] * cr - right_base[2] * sr,
+            ],
         )
-    } else { (right_base, up_base) };
-    CameraBasis { right, up, forward, position }
+    } else {
+        (right_base, up_base)
+    };
+    CameraBasis {
+        right,
+        up,
+        forward,
+        position,
+    }
 }
 
 pub fn to_view_space(p: [f32; 3], basis: &CameraBasis) -> [f32; 3] {
     let v = sub(p, basis.position);
-    [dot(v, basis.right), dot(v, basis.up), dot(v, basis.forward)]
+    [dot(v, basis.right), dot(v, basis.up), -dot(v, basis.forward)]
 }
 
 pub fn sphere_in_frustum(c: [f32; 3], r: f32, near: f32, tan_h: f32, tan_v: f32) -> bool {
-    if c[2] + r < near { return false; }
-    let z = c[2] + r;
+    let depth = -c[2];
+    if depth + r < near { return false; }
+    let z = depth + r;
     if c[0] - r > z * tan_h { return false; }
-    if c[0] + r + z * tan_h < 0.0 { return false; }
+    if c[0] + r < -z * tan_h { return false; }
     if c[1] - r > z * tan_v { return false; }
-    if c[1] + r + z * tan_v < 0.0 { return false; }
+    if c[1] + r < -z * tan_v { return false; }
     true
 }
 
 pub fn tri_outside_frustum(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3], near: f32, tan_h: f32, tan_v: f32) -> bool {
-    if v0[2] < near && v1[2] < near && v2[2] < near { return true; }
-    if v0[0] > v0[2]*tan_h && v1[0] > v1[2]*tan_h && v2[0] > v2[2]*tan_h { return true; }
-    if v0[0] < -v0[2]*tan_h && v1[0] < -v1[2]*tan_h && v2[0] < -v2[2]*tan_h { return true; }
-    if v0[1] > v0[2]*tan_v && v1[1] > v1[2]*tan_v && v2[1] > v2[2]*tan_v { return true; }
-    if v0[1] < -v0[2]*tan_v && v1[1] < -v1[2]*tan_v && v2[1] < -v2[2]*tan_v { return true; }
+    let d0 = -v0[2];
+    let d1 = -v1[2];
+    let d2 = -v2[2];
+    if d0 < near && d1 < near && d2 < near { return true; }
+    if v0[0] > d0*tan_h && v1[0] > d1*tan_h && v2[0] > d2*tan_h { return true; }
+    if v0[0] < -d0*tan_h && v1[0] < -d1*tan_h && v2[0] < -d2*tan_h { return true; }
+    if v0[1] > d0*tan_v && v1[1] > d1*tan_v && v2[1] > d2*tan_v { return true; }
+    if v0[1] < -d0*tan_v && v1[1] < -d1*tan_v && v2[1] < -d2*tan_v { return true; }
     false
 }
 
 fn intersect_near(a: [f32; 3], b: [f32; 3], uva: [f32; 2], uvb: [f32; 2], near: f32) -> ([f32; 3], [f32; 2]) {
-    let t = (near - a[2]) / (b[2] - a[2]);
-    ([a[0] + t*(b[0]-a[0]), a[1] + t*(b[1]-a[1]), near],
+    let da = -a[2];
+    let db = -b[2];
+    let t = (near - da) / (db - da);
+    ([a[0] + t*(b[0]-a[0]), a[1] + t*(b[1]-a[1]), -near],
      [uva[0] + t*(uvb[0]-uva[0]), uva[1] + t*(uvb[1]-uva[1])])
 }
 
@@ -1217,8 +1247,8 @@ fn clip_near_arr(tri: &[([f32; 3], [f32; 2]); 3], near: f32, out: &mut [([f32; 3
     for i in 0..3 {
         let (a, uva) = tri[i];
         let (b, uvb) = tri[(i + 1) % 3];
-        let a_in = a[2] > near;
-        let b_in = b[2] > near;
+        let a_in = -a[2] > near;
+        let b_in = -b[2] > near;
         if b_in {
             if !a_in { out[n] = intersect_near(a, b, uva, uvb, near); n += 1; }
             out[n] = (b, uvb); n += 1;
@@ -1230,7 +1260,7 @@ fn clip_near_arr(tri: &[([f32; 3], [f32; 2]); 3], near: f32, out: &mut [([f32; 3
 }
 
 fn project(v: [f32; 3], focal: f32, width: f32, height: f32) -> ([f32; 2], f32) {
-    let inv_z = 1.0 / v[2];
+    let inv_z = 1.0 / (-v[2]);
     ([width*0.5 + v[0]*inv_z*focal, height*0.5 - v[1]*inv_z*focal], inv_z)
 }
 
@@ -1492,9 +1522,9 @@ pub fn Collect_gpu_lights() -> (Vec<Gpu_light>, [f32; 3]) {
         let pitch = l.light_pitch.to_radians();
         let yaw = l.light_yaw.to_radians();
         let dir = [
-            pitch.cos() * yaw.sin(),
+            -pitch.cos() * yaw.sin(),
             pitch.sin(),
-            pitch.cos() * yaw.cos(),
+            -pitch.cos() * yaw.cos(),
         ];
         let is_spot = l.light_cone_angle > 0.0 && l.light_cone_angle < 360.0;
         let cos_cone = if is_spot {
@@ -2027,7 +2057,11 @@ fn calculate_light_for_triangle(tri: &render_triangle, lights: &[super::Light_co
         if light.light_cone_angle > 0.0 && light.light_cone_angle < 360.0 {
             let pitch = light.light_pitch.to_radians();
             let yaw = light.light_yaw.to_radians();
-            let light_dir = [pitch.cos()*yaw.sin(), pitch.sin(), pitch.cos()*yaw.cos()];
+            let light_dir = [
+                -pitch.cos() * yaw.sin(),
+                pitch.sin(),
+                -pitch.cos() * yaw.cos(),
+            ];
             let to_light = [-dir[0], -dir[1], -dir[2]];
             let cos_a = dot(to_light, light_dir);
             let cone_rad = light.light_cone_angle.to_radians();

@@ -6,11 +6,11 @@ use gltf::animation::util::ReadOutputs;
 const MIRROR_X: bool = true;
 
 fn mirror_x_vec3(v: [f32; 3]) -> [f32; 3] {
-    if MIRROR_X { [-v[0], v[1], v[2]] } else { v }
+    v
 }
 
 fn mirror_x_quat(q: [f32; 4]) -> [f32; 4] {
-    if MIRROR_X { [q[0], -q[1], -q[2], q[3]] } else { q }
+    q
 }
 
 fn rot_y_180_vec3(v: [f32; 3]) -> [f32; 3] {
@@ -500,14 +500,8 @@ pub fn Import_gltf(path: String) -> Option<Import_result> {
             .unwrap_or_else(|| format!("bone_{}", i));
         let parent = find_parent_index(node.index(), &all_nodes);
         let (t, r, s) = node.transform().decomposed();
-        let mut t_mirrored = mirror_x_vec3(t);
-        if parent.is_none() {
-            t_mirrored = rot_y_180_vec3(t_mirrored);
-        }
-        let mut r_mirrored = mirror_x_quat(r);
-        if parent.is_none() {
-            r_mirrored = rot_y_180_quat(r_mirrored);
-        }
+        let t_mirrored = mirror_x_vec3(t);
+        let r_mirrored = mirror_x_quat(r);
         bones.push(Bone_data {
             name: name.clone(),
             parent,
@@ -622,11 +616,7 @@ pub fn Import_gltf(path: String) -> Option<Import_result> {
                 if tri.len() < 3 {
                     continue;
                 }
-                let (a, b, c) = if MIRROR_X {
-                    (tri[0], tri[2], tri[1])
-                } else {
-                    (tri[0], tri[1], tri[2])
-                };
+                let (a, b, c) = (tri[0], tri[1], tri[2]);
                 for idx in [a, b, c] {
                     let ii = idx as usize;
                     if ii >= positions.len() {
@@ -722,26 +712,18 @@ pub fn Import_gltf(path: String) -> Option<Import_result> {
             match (target.property(), out) {
                 (gltf::animation::Property::Translation, ReadOutputs::Translations(iter)) => {
                     let vals: Vec<[f32; 3]> = iter.collect();
-                    let is_root = bones.get(bone_idx).and_then(|b| b.parent).is_none();
                     for (i, &t) in input.iter().enumerate() {
                         if let Some(v) = vals.get(i) {
-                            let mut tv = mirror_x_vec3(*v);
-                            if is_root {
-                                tv = rot_y_180_vec3(tv);
-                            }
+                            let tv = mirror_x_vec3(*v);
                             entry.translation.push((t, tv));
                         }
                     }
                 }
                 (gltf::animation::Property::Rotation, ReadOutputs::Rotations(rots)) => {
                     let vals: Vec<[f32; 4]> = rots.into_f32().collect();
-                    let is_root = bones.get(bone_idx).and_then(|b| b.parent).is_none();
                     for (i, &t) in input.iter().enumerate() {
                         if let Some(v) = vals.get(i) {
-                            let mut rq = mirror_x_quat(*v);
-                            if is_root {
-                                rq = rot_y_180_quat(rq);
-                            }
+                            let rq = mirror_x_quat(*v);
                             entry.rotation.push((t, rq));
                         }
                     }
