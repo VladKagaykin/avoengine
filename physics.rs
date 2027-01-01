@@ -1,11 +1,17 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, Arc, LazyLock};
+use std::fmt::Write;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, LazyLock, Mutex};
 
-use super::{gltf_parser, tick_system, Engine_settings, render};
+use super::{gltf_parser, render, tick_system, Engine_settings};
+
+const PHYSICS_TICK_MULTIPLIER: f32 = 5.0;
+const MAX_PHYSICS_STEPS_PER_CALL: u128 = 8;
+
+static LAST_PHYSICS_TICK: Mutex<Option<u128>> = Mutex::new(None);
 
 #[derive(Clone)]
-pub struct Dynamic_physics_components{
+pub struct Dynamic_physics_components {
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -15,14 +21,13 @@ pub struct Dynamic_physics_components{
     pub vertices: Vec<f32>,
     pub RGBA_color: [u8; 4],
     pub animations_in_play: Vec<String>,
-    pub force_vectors: Vec<[f32;3]>,
+    pub force_vectors: Vec<[f32; 3]>,
     pub impact_with: Vec<u128>,
     pub properties: HashMap<String, String>,
-    pub special_name: String
+    pub special_name: String,
 }
 
 pub static Physics_queue: Mutex<Vec<Dynamic_physics_components>> = Mutex::new(Vec::new());
-
 pub static PHYSICS_BSP_ROOT: Mutex<Option<Box<render::BspNode>>> = Mutex::new(None);
 
 #[derive(Clone)]
@@ -45,6 +50,7 @@ pub static PHYSICS_OBJECT_RESISTANCES: LazyLock<Mutex<HashMap<u128, f32>>> =
 pub static PHYSICS_OBJECT_BOUNCES: LazyLock<Mutex<HashMap<u128, f32>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[inline]
 fn parse_floats(s: &str) -> Vec<f32> {
     s.split(|c: char| c == ',' || c.is_whitespace())
         .filter_map(|x| x.parse().ok())
@@ -52,56 +58,116 @@ fn parse_floats(s: &str) -> Vec<f32> {
 }
 
 fn parse_joint_indices_str(s: &str) -> Vec<[u8; 4]> {
-    s.split(';').filter_map(|entry| {
-        let parts: Vec<u8> = entry.split(',').filter_map(|p| p.parse().ok()).collect();
-        if parts.len() == 4 { Some([parts[0], parts[1], parts[2], parts[3]]) } else { None }
-    }).collect()
+    let mut out = Vec::new();
+    for entry in s.split(';') {
+        let mut it = entry.split(',');
+        if let (Some(a), Some(b), Some(c), Some(d), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        {
+            if let (Ok(v0), Ok(v1), Ok(v2), Ok(v3)) =
+                (a.parse(), b.parse(), c.parse(), d.parse())
+            {
+                out.push([v0, v1, v2, v3]);
+            }
+        }
+    }
+    out
 }
 
 fn parse_joint_weights_str(s: &str) -> Vec<[f32; 4]> {
-    s.split(';').filter_map(|entry| {
-        let parts: Vec<f32> = entry.split(',').filter_map(|p| p.parse().ok()).collect();
-        if parts.len() == 4 { Some([parts[0], parts[1], parts[2], parts[3]]) } else { None }
-    }).collect()
+    let mut out = Vec::new();
+    for entry in s.split(';') {
+        let mut it = entry.split(',');
+        if let (Some(a), Some(b), Some(c), Some(d), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        {
+            if let (Ok(v0), Ok(v1), Ok(v2), Ok(v3)) =
+                (a.parse(), b.parse(), c.parse(), d.parse())
+            {
+                out.push([v0, v1, v2, v3]);
+            }
+        }
+    }
+    out
 }
 
 fn parse_translation_offsets_str(s: &str) -> HashMap<usize, [f32; 3]> {
-    s.split(';').filter_map(|entry| {
-        let (idx_str, vals_str) = entry.split_once(':')?;
-        let idx: usize = idx_str.parse().ok()?;
-        let vals: Vec<f32> = vals_str.split(',').filter_map(|p| p.parse().ok()).collect();
-        if vals.len() == 3 { Some((idx, [vals[0], vals[1], vals[2]])) } else { None }
-    }).collect()
+    let mut out = HashMap::new();
+    for entry in s.split(';') {
+        let Some((idx_str, vals_str)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        let mut it = vals_str.split(',');
+        if let (Some(a), Some(b), Some(c), None) = (it.next(), it.next(), it.next(), it.next()) {
+            if let (Ok(v0), Ok(v1), Ok(v2)) = (a.parse(), b.parse(), c.parse()) {
+                out.insert(idx, [v0, v1, v2]);
+            }
+        }
+    }
+    out
 }
 
 fn parse_rotation_offsets_str(s: &str) -> HashMap<usize, [f32; 4]> {
-    s.split(';').filter_map(|entry| {
-        let (idx_str, vals_str) = entry.split_once(':')?;
-        let idx: usize = idx_str.parse().ok()?;
-        let vals: Vec<f32> = vals_str.split(',').filter_map(|p| p.parse().ok()).collect();
-        if vals.len() == 4 { Some((idx, [vals[0], vals[1], vals[2], vals[3]])) } else { None }
-    }).collect()
+    let mut out = HashMap::new();
+    for entry in s.split(';') {
+        let Some((idx_str, vals_str)) = entry.split_once(':') else {
+            continue;
+        };
+        let Ok(idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        let mut it = vals_str.split(',');
+        if let (Some(a), Some(b), Some(c), Some(d), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        {
+            if let (Ok(v0), Ok(v1), Ok(v2), Ok(v3)) =
+                (a.parse(), b.parse(), c.parse(), d.parse())
+            {
+                out.insert(idx, [v0, v1, v2, v3]);
+            }
+        }
+    }
+    out
 }
 
 fn serialize_translation_offsets_str(m: &HashMap<usize, [f32; 3]>) -> String {
-    m.iter().map(|(k, v)| format!("{}:{},{},{}", k, v[0], v[1], v[2])).collect::<Vec<_>>().join(";")
+    let mut out = String::with_capacity(m.len() * 24);
+    for (i, (k, v)) in m.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        let _ = write!(out, "{}:{},{},{}", k, v[0], v[1], v[2]);
+    }
+    out
 }
 
 fn serialize_rotation_offsets_str(m: &HashMap<usize, [f32; 4]>) -> String {
-    m.iter().map(|(k, v)| format!("{}:{},{},{},{}", k, v[0], v[1], v[2], v[3])).collect::<Vec<_>>().join(";")
+    let mut out = String::with_capacity(m.len() * 32);
+    for (i, (k, v)) in m.iter().enumerate() {
+        if i > 0 {
+            out.push(';');
+        }
+        let _ = write!(out, "{}:{},{},{},{}", k, v[0], v[1], v[2], v[3]);
+    }
+    out
 }
 
 fn compute_bone_world(
     i: usize,
-    parents: &[Option<usize>],
+    bones: &[gltf_parser::Bone_data],
     local: &[[[f32; 4]; 4]],
     world: &mut [[[f32; 4]; 4]],
     computed: &mut [bool],
 ) {
-    if computed[i] { return; }
-    match parents[i] {
+    if computed[i] {
+        return;
+    }
+    match bones[i].parent {
         Some(p) => {
-            compute_bone_world(p, parents, local, world, computed);
+            compute_bone_world(p, bones, local, world, computed);
             world[i] = gltf_parser::mat4_mul(world[p], local[i]);
         }
         None => {
@@ -113,7 +179,7 @@ fn compute_bone_world(
 
 impl Dynamic_physics_components {
     pub fn new(special_name: String) -> Self {
-        let mut properties = HashMap::new();
+        let mut properties = HashMap::with_capacity(8);
         properties.insert("animation_speed".to_string(), "1.0".to_string());
         properties.insert("animation_start_tick".to_string(), "0".to_string());
         properties.insert("resistance".to_string(), "1.0".to_string());
@@ -148,78 +214,115 @@ impl Dynamic_physics_components {
         self.properties.insert("uv".to_string(), result.uv.clone());
         self.properties.insert("texture".to_string(), result.texture_path.clone());
 
-        let ji: String = result.joint_indices.iter()
-            .map(|j| format!("{},{},{},{}", j[0], j[1], j[2], j[3]))
-            .collect::<Vec<_>>().join(";");
+        let mut ji = String::with_capacity(result.joint_indices.len() * 12);
+        for (i, j) in result.joint_indices.iter().enumerate() {
+            if i > 0 {
+                ji.push(';');
+            }
+            let _ = write!(ji, "{},{},{},{}", j[0], j[1], j[2], j[3]);
+        }
         self.properties.insert("joint_indices".to_string(), ji);
 
-        let jw: String = result.joint_weights.iter()
-            .map(|w| format!("{},{},{},{}", w[0], w[1], w[2], w[3]))
-            .collect::<Vec<_>>().join(";");
+        let mut jw = String::with_capacity(result.joint_weights.len() * 24);
+        for (i, w) in result.joint_weights.iter().enumerate() {
+            if i > 0 {
+                jw.push(';');
+            }
+            let _ = write!(jw, "{},{},{},{}", w[0], w[1], w[2], w[3]);
+        }
         self.properties.insert("joint_weights".to_string(), jw);
 
         let id = render::NEXT_SKELETON_ID.fetch_add(1, Ordering::Relaxed);
-        render::SKELETON_REGISTRY.lock().unwrap().insert(id, Arc::clone(&result.skeleton));
+        render::SKELETON_REGISTRY
+            .lock()
+            .unwrap()
+            .insert(id, Arc::clone(&result.skeleton));
         self.properties.insert("skeleton_id".to_string(), id.to_string());
         id
     }
 
+    #[inline]
     pub fn Get_skeleton(&self) -> Option<Arc<gltf_parser::Skeleton_data>> {
-        let id_str = self.properties.get("skeleton_id")?;
-        let id: u64 = id_str.parse().ok()?;
+        let id: u64 = self.properties.get("skeleton_id")?.parse().ok()?;
         render::SKELETON_REGISTRY.lock().unwrap().get(&id).cloned()
     }
 
+    #[inline]
     fn get_animation_start_tick(&self) -> u128 {
-        self.properties.get("animation_start_tick").and_then(|s| s.parse().ok()).unwrap_or(0)
+        self.properties
+            .get("animation_start_tick")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
     }
 
+    #[inline]
     fn get_animation_speed(&self) -> f32 {
-        self.properties.get("animation_speed").and_then(|s| s.parse().ok()).unwrap_or(1.0)
+        self.properties
+            .get("animation_speed")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1.0)
     }
 
     fn get_uvs(&self) -> Vec<f32> {
-        self.properties.get("uv").map(|s| parse_floats(s)).unwrap_or_default()
+        self.properties
+            .get("uv")
+            .map(|s| parse_floats(s))
+            .unwrap_or_default()
     }
 
     fn get_joint_indices(&self) -> Vec<[u8; 4]> {
-        self.properties.get("joint_indices").map(|s| parse_joint_indices_str(s)).unwrap_or_default()
+        self.properties
+            .get("joint_indices")
+            .map(|s| parse_joint_indices_str(s))
+            .unwrap_or_default()
     }
 
     fn get_joint_weights(&self) -> Vec<[f32; 4]> {
-        self.properties.get("joint_weights").map(|s| parse_joint_weights_str(s)).unwrap_or_default()
+        self.properties
+            .get("joint_weights")
+            .map(|s| parse_joint_weights_str(s))
+            .unwrap_or_default()
     }
 
     fn get_translation_offsets(&self) -> HashMap<usize, [f32; 3]> {
-        self.properties.get("bone_translation_offsets")
+        self.properties
+            .get("bone_translation_offsets")
             .map(|s| parse_translation_offsets_str(s))
             .unwrap_or_default()
     }
 
     fn get_rotation_offsets(&self) -> HashMap<usize, [f32; 4]> {
-        self.properties.get("bone_rotation_offsets")
+        self.properties
+            .get("bone_rotation_offsets")
             .map(|s| parse_rotation_offsets_str(s))
             .unwrap_or_default()
     }
 
     pub fn Play_animation(&mut self, name: String) {
-        let skel = match self.Get_skeleton() { Some(s) => s, None => return };
-        if !skel.animations.contains_key(&name) { return; }
-        if self.animations_in_play.contains(&name) { return; }
+        let Some(skel) = self.Get_skeleton() else {
+            return;
+        };
+        if !skel.animations.contains_key(&name) || self.animations_in_play.contains(&name) {
+            return;
+        }
         if self.animations_in_play.is_empty() {
             let tick = tick_system::Get_current_tick();
-            self.properties.insert("animation_start_tick".to_string(), tick.to_string());
+            self.properties
+                .insert("animation_start_tick".to_string(), tick.to_string());
         }
         self.animations_in_play.push(name);
     }
 
     pub fn Set_default_animation(&mut self, name: String) {
-        let skel = match self.Get_skeleton() { Some(s) => s, None => return };
+        let Some(skel) = self.Get_skeleton() else {
+            return;
+        };
         if skel.animations.contains_key(&name) {
             self.properties.insert("default_animation".to_string(), name);
             if self.animations_in_play.is_empty() {
                 let tick = tick_system::Get_current_tick();
-                self.properties.insert("animation_start_tick".to_string(), tick.to_string());
+                self.properties
+                    .insert("animation_start_tick".to_string(), tick.to_string());
             }
         }
     }
@@ -227,94 +330,144 @@ impl Dynamic_physics_components {
     pub fn Stop_all_animations(&mut self) {
         self.animations_in_play.clear();
         let tick = tick_system::Get_current_tick();
-        self.properties.insert("animation_start_tick".to_string(), tick.to_string());
+        self.properties
+            .insert("animation_start_tick".to_string(), tick.to_string());
     }
 
     pub fn update_animations(&mut self, current_tick: u128, tick_ms: f32) {
-        if self.animations_in_play.is_empty() { return; }
-        let skel = match self.Get_skeleton() { Some(s) => s, None => return };
+        if self.animations_in_play.is_empty() {
+            return;
+        }
+        let Some(skel) = self.Get_skeleton() else {
+            return;
+        };
 
         let start_tick = self.get_animation_start_tick();
-        let speed      = self.get_animation_speed();
-        let elapsed    = current_tick.saturating_sub(start_tick) as f32 * tick_ms * speed;
+        let speed = self.get_animation_speed();
+        let elapsed = current_tick.saturating_sub(start_tick) as f32 * tick_ms * speed;
 
         self.animations_in_play.retain(|name| {
-            match skel.animations.get(name) {
-                Some(anim) => anim.duration <= 0.0 || elapsed < anim.duration,
-                None => false,
-            }
+            skel.animations
+                .get(name)
+                .map_or(false, |anim| anim.duration <= 0.0 || elapsed < anim.duration)
         });
 
         if self.animations_in_play.is_empty() {
-            self.properties.insert(
-                "animation_start_tick".to_string(),
-                current_tick.to_string(),
-            );
+            self.properties
+                .insert("animation_start_tick".to_string(), current_tick.to_string());
         }
     }
 
-    pub fn Set_x(&mut self, delta: f32) { self.x += delta; }
-    pub fn Set_y(&mut self, delta: f32) { self.y += delta; }
-    pub fn Set_z(&mut self, delta: f32) { self.z += delta; }
-
-    pub fn Set_pitch(&mut self, delta: f32) { self.pitch += delta; }
-    pub fn Set_yaw(&mut self, delta: f32) { self.yaw += delta; }
-    pub fn Set_roll(&mut self, delta: f32) { self.roll += delta; }
-
-    pub fn Set_R(&mut self, delta: i16) { self.RGBA_color[0] = (self.RGBA_color[0] as i16 + delta).clamp(0, 255) as u8; }
-    pub fn Set_G(&mut self, delta: i16) { self.RGBA_color[1] = (self.RGBA_color[1] as i16 + delta).clamp(0, 255) as u8; }
-    pub fn Set_B(&mut self, delta: i16) { self.RGBA_color[2] = (self.RGBA_color[2] as i16 + delta).clamp(0, 255) as u8; }
-    pub fn Set_A(&mut self, delta: i16) { self.RGBA_color[3] = (self.RGBA_color[3] as i16 + delta).clamp(0, 255) as u8; }
+    #[inline]
+    pub fn Set_x(&mut self, delta: f32) {
+        self.x += delta;
+    }
+    #[inline]
+    pub fn Set_y(&mut self, delta: f32) {
+        self.y += delta;
+    }
+    #[inline]
+    pub fn Set_z(&mut self, delta: f32) {
+        self.z += delta;
+    }
+    #[inline]
+    pub fn Set_pitch(&mut self, delta: f32) {
+        self.pitch += delta;
+    }
+    #[inline]
+    pub fn Set_yaw(&mut self, delta: f32) {
+        self.yaw += delta;
+    }
+    #[inline]
+    pub fn Set_roll(&mut self, delta: f32) {
+        self.roll += delta;
+    }
+    #[inline]
+    pub fn Set_R(&mut self, delta: i16) {
+        self.RGBA_color[0] = (self.RGBA_color[0] as i16 + delta).clamp(0, 255) as u8;
+    }
+    #[inline]
+    pub fn Set_G(&mut self, delta: i16) {
+        self.RGBA_color[1] = (self.RGBA_color[1] as i16 + delta).clamp(0, 255) as u8;
+    }
+    #[inline]
+    pub fn Set_B(&mut self, delta: i16) {
+        self.RGBA_color[2] = (self.RGBA_color[2] as i16 + delta).clamp(0, 255) as u8;
+    }
+    #[inline]
+    pub fn Set_A(&mut self, delta: i16) {
+        self.RGBA_color[3] = (self.RGBA_color[3] as i16 + delta).clamp(0, 255) as u8;
+    }
 
     pub fn Set_animation_speed(&mut self, delta: f32) {
         let cur = self.get_animation_speed();
-        self.properties.insert("animation_speed".to_string(), (cur + delta).max(0.0).to_string());
+        self.properties
+            .insert("animation_speed".to_string(), (cur + delta).max(0.0).to_string());
     }
 
     pub fn Set_resistance(&mut self, r: f32) {
-        self.properties.insert("resistance".to_string(), r.max(0.0).to_string());
+        self.properties
+            .insert("resistance".to_string(), r.max(0.0).to_string());
     }
 
+    #[inline]
     pub fn Get_resistance(&self) -> f32 {
-        self.properties.get("resistance")
+        self.properties
+            .get("resistance")
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0f32)
-            .max(0.0f32)
+            .unwrap_or(1.0)
+            .max(0.0)
     }
 
     pub fn Set_bounce(&mut self, b: f32) {
-        self.properties.insert("bounce".to_string(), b.max(0.0).to_string());
+        self.properties
+            .insert("bounce".to_string(), b.max(0.0).to_string());
     }
 
+    #[inline]
     pub fn Get_bounce(&self) -> f32 {
-        self.properties.get("bounce")
+        self.properties
+            .get("bounce")
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(0.0f32)
-            .max(0.0f32)
+            .unwrap_or(0.0)
+            .max(0.0)
     }
 
     pub fn Set_mass(&mut self, m: f32) {
-        self.properties.insert("mass".to_string(), m.max(0.0).to_string());
+        self.properties
+            .insert("mass".to_string(), m.max(0.0).to_string());
     }
 
+    #[inline]
     pub fn Get_mass(&self) -> f32 {
-        let m = self.properties.get("mass")
+        let m = self
+            .properties
+            .get("mass")
             .and_then(|s| s.parse::<f32>().ok())
-            .unwrap_or(1.0f32);
-        if m > 1e-6 { m } else { 1.0 }
+            .unwrap_or(1.0);
+        if m > 1e-6 {
+            m
+        } else {
+            1.0
+        }
     }
 
     pub fn Set_bone_translation(&mut self, bone_idx: usize, dx: f32, dy: f32, dz: f32) {
         let mut m = self.get_translation_offsets();
         let e = m.entry(bone_idx).or_insert([0.0; 3]);
-        e[0] += dx; e[1] += dy; e[2] += dz;
-        self.properties.insert("bone_translation_offsets".to_string(), serialize_translation_offsets_str(&m));
+        e[0] += dx;
+        e[1] += dy;
+        e[2] += dz;
+        self.properties.insert(
+            "bone_translation_offsets".to_string(),
+            serialize_translation_offsets_str(&m),
+        );
     }
 
     pub fn Set_bone_rotation(&mut self, bone_idx: usize, dx: f32, dy: f32, dz: f32) {
-        let hx = (dx * 0.5).sin(); let cx = (dx * 0.5).cos();
-        let hy = (dy * 0.5).sin(); let cy = (dy * 0.5).cos();
-        let hz = (dz * 0.5).sin(); let cz = (dz * 0.5).cos();
+        let (hx, cx) = (dx * 0.5).sin_cos();
+        let (hy, cy) = (dy * 0.5).sin_cos();
+        let (hz, cz) = (dz * 0.5).sin_cos();
         let q = [
             hx * cy * cz - cx * hy * hz,
             cx * hy * cz + hx * cy * hz,
@@ -324,23 +477,59 @@ impl Dynamic_physics_components {
         let mut m = self.get_rotation_offsets();
         let e = m.entry(bone_idx).or_insert([0.0, 0.0, 0.0, 1.0]);
         *e = gltf_parser::quat_mul(*e, q);
-        self.properties.insert("bone_rotation_offsets".to_string(), serialize_rotation_offsets_str(&m));
+        self.properties.insert(
+            "bone_rotation_offsets".to_string(),
+            serialize_rotation_offsets_str(&m),
+        );
     }
 
-    pub fn Get_x(&self) -> f32 { self.x }
-    pub fn Get_y(&self) -> f32 { self.y }
-    pub fn Get_z(&self) -> f32 { self.z }
-    pub fn Get_pitch(&self) -> f32 { self.pitch }
-    pub fn Get_yaw(&self) -> f32 { self.yaw }
-    pub fn Get_roll(&self) -> f32 { self.roll }
-    pub fn Get_R(&self) -> u8 { self.RGBA_color[0] }
-    pub fn Get_G(&self) -> u8 { self.RGBA_color[1] }
-    pub fn Get_B(&self) -> u8 { self.RGBA_color[2] }
-    pub fn Get_A(&self) -> u8 { self.RGBA_color[3] }
-    pub fn Get_animation_speed(&self) -> f32 { self.get_animation_speed() }
+    #[inline]
+    pub fn Get_x(&self) -> f32 {
+        self.x
+    }
+    #[inline]
+    pub fn Get_y(&self) -> f32 {
+        self.y
+    }
+    #[inline]
+    pub fn Get_z(&self) -> f32 {
+        self.z
+    }
+    #[inline]
+    pub fn Get_pitch(&self) -> f32 {
+        self.pitch
+    }
+    #[inline]
+    pub fn Get_yaw(&self) -> f32 {
+        self.yaw
+    }
+    #[inline]
+    pub fn Get_roll(&self) -> f32 {
+        self.roll
+    }
+    #[inline]
+    pub fn Get_R(&self) -> u8 {
+        self.RGBA_color[0]
+    }
+    #[inline]
+    pub fn Get_G(&self) -> u8 {
+        self.RGBA_color[1]
+    }
+    #[inline]
+    pub fn Get_B(&self) -> u8 {
+        self.RGBA_color[2]
+    }
+    #[inline]
+    pub fn Get_A(&self) -> u8 {
+        self.RGBA_color[3]
+    }
+    #[inline]
+    pub fn Get_animation_speed(&self) -> f32 {
+        self.get_animation_speed()
+    }
 
     pub fn Get_current_animation_time(&self) -> f32 {
-        let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
+        let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 * 0.001;
         self.Get_current_animation_time_at(tick_system::Get_current_tick(), tick_ms)
     }
 
@@ -349,28 +538,44 @@ impl Dynamic_physics_components {
             self.animations_in_play.first(),
             self.properties.get("default_animation"),
         ) {
-            (Some(n), _)    => (n.clone(), true),
-            (None, Some(d)) => (d.clone(), false),
-            (None, None)    => return 0.0,
+            (Some(n), _) => (n.as_str(), true),
+            (None, Some(d)) => (d.as_str(), false),
+            (None, None) => return 0.0,
         };
-        let skel = match self.Get_skeleton() { Some(s) => s, None => return 0.0 };
-        let anim = match skel.animations.get(&anim_name) { Some(a) => a, None => return 0.0 };
+        let Some(skel) = self.Get_skeleton() else {
+            return 0.0;
+        };
+        let Some(anim) = skel.animations.get(anim_name) else {
+            return 0.0;
+        };
+        if anim.duration <= 0.0 {
+            return 0.0;
+        }
         let elapsed = current_tick.saturating_sub(self.get_animation_start_tick()) as f32
-            * tick_ms * self.get_animation_speed();
-        if anim.duration <= 0.0 { return 0.0; }
-        if is_once { elapsed.min(anim.duration) } else { elapsed % anim.duration }
+            * tick_ms
+            * self.get_animation_speed();
+        if is_once {
+            elapsed.min(anim.duration)
+        } else {
+            elapsed % anim.duration
+        }
     }
 
     pub fn Get_bone_names(&self) -> Vec<String> {
-        self.Get_skeleton().map(|s| s.bones.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
+        self.Get_skeleton()
+            .map(|s| s.bones.iter().map(|b| b.name.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub fn Get_animation_names(&self) -> Vec<String> {
-        self.Get_skeleton().map(|s| s.animations.keys().cloned().collect()).unwrap_or_default()
+        self.Get_skeleton()
+            .map(|s| s.animations.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn Get_bone_index(&self, bone_name: &str) -> Option<usize> {
-        self.Get_skeleton().and_then(|s| s.bones.iter().position(|b| b.name == bone_name))
+        self.Get_skeleton()
+            .and_then(|s| s.bones.iter().position(|b| b.name == bone_name))
     }
 
     pub fn Get_bone_local_translation(&self, bone_name: &str) -> Option<[f32; 3]> {
@@ -378,16 +583,28 @@ impl Dynamic_physics_components {
         let idx = skel.bones.iter().position(|b| b.name == bone_name)?;
         let bone = &skel.bones[idx];
         let time = self.Get_current_animation_time();
-        let anim_name: Option<String> = self.animations_in_play.first()
-            .or(self.properties.get("default_animation")).cloned();
+        let anim_name = self
+            .animations_in_play
+            .first()
+            .or_else(|| self.properties.get("default_animation"));
         let base = if let Some(name) = anim_name {
-            if let Some(anim) = skel.animations.get(&name) {
+            if let Some(anim) = skel.animations.get(name.as_str()) {
                 if let Some(tr) = anim.tracks.get(&idx) {
                     gltf_parser::eval_translation(&tr.translation, time, bone.translation)
-                } else { bone.translation }
-            } else { bone.translation }
-        } else { bone.translation };
-        let off = self.get_translation_offsets().get(&idx).copied().unwrap_or([0.0; 3]);
+                } else {
+                    bone.translation
+                }
+            } else {
+                bone.translation
+            }
+        } else {
+            bone.translation
+        };
+        let off = self
+            .get_translation_offsets()
+            .get(&idx)
+            .copied()
+            .unwrap_or([0.0; 3]);
         Some([base[0] + off[0], base[1] + off[1], base[2] + off[2]])
     }
 
@@ -396,15 +613,23 @@ impl Dynamic_physics_components {
         let idx = skel.bones.iter().position(|b| b.name == bone_name)?;
         let bone = &skel.bones[idx];
         let time = self.Get_current_animation_time();
-        let anim_name: Option<String> = self.animations_in_play.first()
-            .or(self.properties.get("default_animation")).cloned();
+        let anim_name = self
+            .animations_in_play
+            .first()
+            .or_else(|| self.properties.get("default_animation"));
         let base = if let Some(name) = anim_name {
-            if let Some(anim) = skel.animations.get(&name) {
+            if let Some(anim) = skel.animations.get(name.as_str()) {
                 if let Some(tr) = anim.tracks.get(&idx) {
                     gltf_parser::eval_rotation(&tr.rotation, time, bone.rotation)
-                } else { bone.rotation }
-            } else { bone.rotation }
-        } else { bone.rotation };
+                } else {
+                    bone.rotation
+                }
+            } else {
+                bone.rotation
+            }
+        } else {
+            bone.rotation
+        };
         if let Some(off) = self.get_rotation_offsets().get(&idx) {
             Some(gltf_parser::quat_mul(base, *off))
         } else {
@@ -413,96 +638,110 @@ impl Dynamic_physics_components {
     }
 
     pub fn compute_pose(&self) -> (Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>) {
-        let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
+        let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 * 0.001;
         self.compute_pose_at(tick_system::Get_current_tick(), tick_ms)
     }
 
-    pub fn compute_pose_at(&self, current_tick: u128, tick_ms: f32) -> (Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>) {
-        let skel = match self.Get_skeleton() { Some(s) => s, None => return (Vec::new(), Vec::new()) };
+    pub fn compute_pose_at(
+        &self,
+        current_tick: u128,
+        tick_ms: f32,
+    ) -> (Vec<[[f32; 4]; 4]>, Vec<[[f32; 4]; 4]>) {
+        let Some(skel) = self.Get_skeleton() else {
+            return (Vec::new(), Vec::new());
+        };
         let n = skel.bones.len();
-        if n == 0 { return (Vec::new(), Vec::new()); }
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
 
         let trans_offsets = self.get_translation_offsets();
         let rot_offsets = self.get_rotation_offsets();
-        let start_tick = self.get_animation_start_tick();
-        let speed = self.get_animation_speed();
+        let elapsed = current_tick.saturating_sub(self.get_animation_start_tick()) as f32
+            * tick_ms
+            * self.get_animation_speed();
 
-        let mut active: Vec<(String, bool)> = self.animations_in_play.iter()
-            .map(|n| (n.clone(), true))
-            .collect();
+        let mut active: Vec<(&gltf_parser::Animation_data, f32)> =
+            Vec::with_capacity(self.animations_in_play.len().max(1));
+
+        for name in &self.animations_in_play {
+            if let Some(anim) = skel.animations.get(name.as_str()) {
+                let t = if anim.duration <= 0.0 {
+                    0.0
+                } else {
+                    elapsed.min(anim.duration)
+                };
+                active.push((anim, t));
+            }
+        }
         if active.is_empty() {
             if let Some(d) = self.properties.get("default_animation") {
-                active.push((d.clone(), false));
+                if let Some(anim) = skel.animations.get(d.as_str()) {
+                    let t = if anim.duration <= 0.0 {
+                        0.0
+                    } else {
+                        elapsed % anim.duration
+                    };
+                    active.push((anim, t));
+                }
             }
         }
 
-        let times: Vec<f32> = active.iter().map(|(name, is_once)| {
-            if let Some(anim) = skel.animations.get(name) {
-                let elapsed = current_tick.saturating_sub(start_tick) as f32 * tick_ms * speed;
-                if anim.duration <= 0.0 {
-                    0.0
-                } else if *is_once {
-                    elapsed.min(anim.duration)
-                } else {
-                    elapsed % anim.duration
-                }
-            } else { 0.0 }
-        }).collect();
-
-        let mut local = vec![gltf_parser::mat4_identity(); n];
-
-        for i in 0..n {
-            let bone = &skel.bones[i];
-
+        let mut local = Vec::with_capacity(n);
+        for (i, bone) in skel.bones.iter().enumerate() {
             let mut sum_t = [0.0f32; 3];
             let mut sum_s = [0.0f32; 3];
             let mut weight_count = 0usize;
             let mut base_r = bone.rotation;
 
-            for (k, (name, _is_once)) in active.iter().enumerate() {
-                let anim = match skel.animations.get(name) { Some(a) => a, None => continue };
-                let at = times[k];
+            for &(anim, at) in &active {
                 if let Some(tr) = anim.tracks.get(&i) {
                     let t = gltf_parser::eval_translation(&tr.translation, at, bone.translation);
                     let s = gltf_parser::eval_scale(&tr.scale, at, bone.scale);
                     let r = gltf_parser::eval_rotation(&tr.rotation, at, bone.rotation);
-                    sum_t[0] += t[0]; sum_t[1] += t[1]; sum_t[2] += t[2];
-                    sum_s[0] += s[0]; sum_s[1] += s[1]; sum_s[2] += s[2];
+                    sum_t[0] += t[0];
+                    sum_t[1] += t[1];
+                    sum_t[2] += t[2];
+                    sum_s[0] += s[0];
+                    sum_s[1] += s[1];
+                    sum_s[2] += s[2];
                     if weight_count == 0 {
                         base_r = r;
                     } else {
-                        base_r = gltf_parser::quat_slerp(base_r, r, 1.0 / (weight_count as f32 + 1.0));
+                        base_r =
+                            gltf_parser::quat_slerp(base_r, r, 1.0 / (weight_count as f32 + 1.0));
                     }
                     weight_count += 1;
                 }
             }
 
             let (mut t, mut r, s) = if weight_count > 0 {
-                let wc = weight_count as f32;
+                let inv_wc = 1.0 / weight_count as f32;
                 (
-                    [sum_t[0] / wc, sum_t[1] / wc, sum_t[2] / wc],
+                    [sum_t[0] * inv_wc, sum_t[1] * inv_wc, sum_t[2] * inv_wc],
                     base_r,
-                    [sum_s[0] / wc, sum_s[1] / wc, sum_s[2] / wc],
+                    [sum_s[0] * inv_wc, sum_s[1] * inv_wc, sum_s[2] * inv_wc],
                 )
             } else {
                 (bone.translation, bone.rotation, bone.scale)
             };
 
             if let Some(off) = trans_offsets.get(&i) {
-                t[0] += off[0]; t[1] += off[1]; t[2] += off[2];
+                t[0] += off[0];
+                t[1] += off[1];
+                t[2] += off[2];
             }
             if let Some(off) = rot_offsets.get(&i) {
                 r = gltf_parser::quat_mul(r, *off);
             }
 
-            local[i] = gltf_parser::trs_to_matrix(t, r, s);
+            local.push(gltf_parser::trs_to_matrix(t, r, s));
         }
 
-        let parents: Vec<Option<usize>> = skel.bones.iter().map(|b| b.parent).collect();
         let mut world = vec![gltf_parser::mat4_identity(); n];
         let mut computed = vec![false; n];
         for i in 0..n {
-            compute_bone_world(i, &parents, &local, &mut world, &mut computed);
+            compute_bone_world(i, &skel.bones, &local, &mut world, &mut computed);
         }
 
         (local, world)
@@ -525,65 +764,80 @@ impl Dynamic_physics_components {
         let trace = m[0][0] + m[1][1] + m[2][2];
         if trace > 0.0 {
             let s = (trace + 1.0).sqrt() * 2.0;
+            let inv_s = 1.0 / s;
             Some([
-                (m[2][1] - m[1][2]) / s,
-                (m[0][2] - m[2][0]) / s,
-                (m[1][0] - m[0][1]) / s,
+                (m[2][1] - m[1][2]) * inv_s,
+                (m[0][2] - m[2][0]) * inv_s,
+                (m[1][0] - m[0][1]) * inv_s,
                 0.25 * s,
             ])
         } else if m[0][0] > m[1][1] && m[0][0] > m[2][2] {
             let s = (1.0 + m[0][0] - m[1][1] - m[2][2]).sqrt() * 2.0;
+            let inv_s = 1.0 / s;
             Some([
                 0.25 * s,
-                (m[0][1] + m[1][0]) / s,
-                (m[0][2] + m[2][0]) / s,
-                (m[2][1] - m[1][2]) / s,
+                (m[0][1] + m[1][0]) * inv_s,
+                (m[0][2] + m[2][0]) * inv_s,
+                (m[2][1] - m[1][2]) * inv_s,
             ])
         } else if m[1][1] > m[2][2] {
             let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
+            let inv_s = 1.0 / s;
             Some([
-                (m[0][1] + m[1][0]) / s,
+                (m[0][1] + m[1][0]) * inv_s,
                 0.25 * s,
-                (m[1][2] + m[2][1]) / s,
-                (m[0][2] - m[2][0]) / s,
+                (m[1][2] + m[2][1]) * inv_s,
+                (m[0][2] - m[2][0]) * inv_s,
             ])
         } else {
             let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
+            let inv_s = 1.0 / s;
             Some([
-                (m[0][2] + m[2][0]) / s,
-                (m[1][2] + m[2][1]) / s,
+                (m[0][2] + m[2][0]) * inv_s,
+                (m[1][2] + m[2][1]) * inv_s,
                 0.25 * s,
-                (m[1][0] - m[0][1]) / s,
+                (m[1][0] - m[0][1]) * inv_s,
             ])
         }
     }
 
     pub fn Add_force(&mut self, force: [f32; 3]) {
-        let m = self.Get_mass();
-        self.force_vectors.push([force[0] / m, force[1] / m, force[2] / m]);
+        let inv_m = 1.0 / self.Get_mass();
+        self.force_vectors
+            .push([force[0] * inv_m, force[1] * inv_m, force[2] * inv_m]);
     }
 
+    #[inline]
     pub fn Clear_forces(&mut self) {
         self.force_vectors.clear();
     }
 
+    #[inline]
     pub fn Get_forces(&self) -> Vec<[f32; 3]> {
         self.force_vectors.clone()
     }
 
+    #[inline]
     pub fn Add_impact(&mut self, id: u128) {
         if !self.impact_with.contains(&id) {
             self.impact_with.push(id);
         }
     }
 
+    #[inline]
     pub fn Clear_impacts(&mut self) {
         self.impact_with.clear();
     }
 
+    #[inline]
     pub fn Get_impacts(&self) -> Vec<u128> {
         self.impact_with.clone()
     }
+}
+
+#[inline]
+fn has_collision(props: &HashMap<String, String>) -> bool {
+    props.get("collision").map_or(false, |v| v == "1")
 }
 
 fn to_draw_components(p: &super::Physics_components, id: usize) -> super::Draw_components {
@@ -603,68 +857,82 @@ fn to_draw_components(p: &super::Physics_components, id: usize) -> super::Draw_c
     }
 }
 
-fn build_static_mesh_tris(scene: &[super::Physics_components]) -> Vec<StaticMeshTri> {
-    let mut out = Vec::new();
-    for (idx, p) in scene.iter().enumerate() {
-        if !p.properties.get("collision").map(|v| v == "1").unwrap_or(false) {
-            continue;
-        }
-        let draw = to_draw_components(p, idx);
-        let tris = render::triangulation(vec![draw]);
-        let oid = idx as u128;
-        for t in tris {
-            let v0 = [t.vertices[0], t.vertices[1], t.vertices[2]];
-            let v1 = [t.vertices[3], t.vertices[4], t.vertices[5]];
-            let v2 = [t.vertices[6], t.vertices[7], t.vertices[8]];
-            let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
-            let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
-            let n = cross(e1, e2);
-            let len = length(n);
-            let normal = if len > 1e-8 { [n[0] / len, n[1] / len, n[2] / len] } else { [0.0, 1.0, 0.0] };
-            let min = [
-                v0[0].min(v1[0]).min(v2[0]),
-                v0[1].min(v1[1]).min(v2[1]),
-                v0[2].min(v1[2]).min(v2[2]),
-            ];
-            let max = [
-                v0[0].max(v1[0]).max(v2[0]),
-                v0[1].max(v1[1]).max(v2[1]),
-                v0[2].max(v1[2]).max(v2[2]),
-            ];
-            out.push(StaticMeshTri { oid, v0, v1, v2, normal, min, max });
-        }
+fn build_static_mesh_tris_from_triangles(triangles: &[render::render_triangle]) -> Vec<StaticMeshTri> {
+    let mut out = Vec::with_capacity(triangles.len());
+    for t in triangles {
+        let oid = tri_object_id(t);
+        let v0 = [t.vertices[0], t.vertices[1], t.vertices[2]];
+        let v1 = [t.vertices[3], t.vertices[4], t.vertices[5]];
+        let v2 = [t.vertices[6], t.vertices[7], t.vertices[8]];
+        let e1 = sub(v1, v0);
+        let e2 = sub(v2, v0);
+        let n = cross(e1, e2);
+        let len_sq = dot(n, n);
+        let normal = if len_sq > 1e-16 {
+            let inv_len = 1.0 / len_sq.sqrt();
+            [n[0] * inv_len, n[1] * inv_len, n[2] * inv_len]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let min = [
+            v0[0].min(v1[0]).min(v2[0]),
+            v0[1].min(v1[1]).min(v2[1]),
+            v0[2].min(v1[2]).min(v2[2]),
+        ];
+        let max = [
+            v0[0].max(v1[0]).max(v2[0]),
+            v0[1].max(v1[1]).max(v2[1]),
+            v0[2].max(v1[2]).max(v2[2]),
+        ];
+        out.push(StaticMeshTri {
+            oid,
+            v0,
+            v1,
+            v2,
+            normal,
+            min,
+            max,
+        });
     }
     out
 }
 
 pub fn Bake_physics_scene() {
-    let scene = super::Physics_scene.lock().unwrap().clone();
-    let draw_components: Vec<super::Draw_components> = scene.iter()
-        .enumerate()
-        .filter(|(_, p)| p.properties.get("collision").map(|v| v == "1").unwrap_or(false))
-        .map(|(idx, p)| to_draw_components(p, idx))
-        .collect();
-    let triangles = render::triangulation(draw_components);
-    let tree = render::build_bsp(triangles, 0);
-    *PHYSICS_BSP_ROOT.lock().unwrap() = Some(Box::new(tree));
-    *STATIC_MESH_TRIS.lock().unwrap() = build_static_mesh_tris(&scene);
-
-    let mut resistances = HashMap::new();
-    let mut bounces = HashMap::new();
-    for (idx, p) in scene.iter().enumerate() {
-        if p.properties.get("collision").map(|v| v == "1").unwrap_or(false) {
-            let r = p.properties.get("resistance")
+    let (draw_components, resistances, bounces) = {
+        let scene = super::Physics_scene.lock().unwrap();
+        let mut draws = Vec::with_capacity(scene.len());
+        let mut res = HashMap::with_capacity(scene.len());
+        let mut bnc = HashMap::with_capacity(scene.len());
+        for (idx, p) in scene.iter().enumerate() {
+            if !has_collision(&p.properties) {
+                continue;
+            }
+            draws.push(to_draw_components(p, idx));
+            let oid = idx as u128;
+            let r = p
+                .properties
+                .get("resistance")
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(1.0)
                 .max(0.0);
-            let b = p.properties.get("bounce")
+            let b = p
+                .properties
+                .get("bounce")
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(1.0)
                 .max(0.0);
-            resistances.insert(idx as u128, r);
-            bounces.insert(idx as u128, b);
+            res.insert(oid, r);
+            bnc.insert(oid, b);
         }
-    }
+        (draws, res, bnc)
+    };
+
+    let triangles = render::triangulation(draw_components);
+    let static_tris = build_static_mesh_tris_from_triangles(&triangles);
+    let tree = render::build_bsp(triangles, 0);
+
+    *PHYSICS_BSP_ROOT.lock().unwrap() = Some(Box::new(tree));
+    *STATIC_MESH_TRIS.lock().unwrap() = static_tris;
     *PHYSICS_OBJECT_RESISTANCES.lock().unwrap() = resistances;
     *PHYSICS_OBJECT_BOUNCES.lock().unwrap() = bounces;
 
@@ -691,10 +959,16 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 #[inline]
+fn length_sq(a: [f32; 3]) -> f32 {
+    dot(a, a)
+}
+
+#[inline]
 fn length(a: [f32; 3]) -> f32 {
     dot(a, a).sqrt()
 }
 
+#[inline]
 fn ray_triangle_intersect(
     orig: [f32; 3],
     dir: [f32; 3],
@@ -704,45 +978,44 @@ fn ray_triangle_intersect(
     let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
     let p2 = [tri.vertices[6], tri.vertices[7], tri.vertices[8]];
 
-    let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-    let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-    let h = [
-        dir[1] * e2[2] - dir[2] * e2[1],
-        dir[2] * e2[0] - dir[0] * e2[2],
-        dir[0] * e2[1] - dir[1] * e2[0],
-    ];
-    let a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
-    if a.abs() < 1e-8 { return None; }
+    let e1 = sub(p1, p0);
+    let e2 = sub(p2, p0);
+    let h = cross(dir, e2);
+    let a = dot(e1, h);
+    if a.abs() < 1e-8 {
+        return None;
+    }
     let f = 1.0 / a;
-    let s = [orig[0] - p0[0], orig[1] - p0[1], orig[2] - p0[2]];
-    let u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
-    if u < 0.0 || u > 1.0 { return None; }
-    let q = [
-        s[1] * e1[2] - s[2] * e1[1],
-        s[2] * e1[0] - s[0] * e1[2],
-        s[0] * e1[1] - s[1] * e1[0],
-    ];
-    let v = f * (dir[0] * q[0] + dir[1] * q[1] + dir[2] * q[2]);
-    if v < 0.0 || u + v > 1.0 { return None; }
-    let t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
-    if t <= 1e-4 { return None; }
+    let s = sub(orig, p0);
+    let u = f * dot(s, h);
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let v = f * dot(dir, q);
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = f * dot(e2, q);
+    if t <= 1e-4 {
+        return None;
+    }
 
-    let nrm = [
-        e1[1] * e2[2] - e1[2] * e2[1],
-        e1[2] * e2[0] - e1[0] * e2[2],
-        e1[0] * e2[1] - e1[1] * e2[0],
-    ];
-    let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
-    let normal = if len > 1e-8 {
-        [nrm[0] / len, nrm[1] / len, nrm[2] / len]
+    let nrm = cross(e1, e2);
+    let len_sq = length_sq(nrm);
+    let normal = if len_sq > 1e-16 {
+        let inv_len = 1.0 / len_sq.sqrt();
+        [nrm[0] * inv_len, nrm[1] * inv_len, nrm[2] * inv_len]
     } else {
         [0.0, 1.0, 0.0]
     };
     Some((t, normal))
 }
 
+#[inline]
 fn tri_object_id(tri: &render::render_triangle) -> u128 {
-    tri.properties.get("_physics_object_id")
+    tri.properties
+        .get("_physics_object_id")
         .and_then(|s| s.parse::<u128>().ok())
         .unwrap_or(u128::MAX)
 }
@@ -764,7 +1037,13 @@ fn raycast_bsp_recursive(
                 }
             }
         }
-        render::BspNode::Internal { plane, coplanar, front, back, .. } => {
+        render::BspNode::Internal {
+            plane,
+            coplanar,
+            front,
+            back,
+            ..
+        } => {
             for tri in coplanar {
                 if let Some((t, n)) = ray_triangle_intersect(orig, dir, tri) {
                     if t <= max_t && best.map_or(true, |(bt, _, _)| t < bt) {
@@ -772,21 +1051,18 @@ fn raycast_bsp_recursive(
                     }
                 }
             }
-            let d = (orig[0] - plane.point[0]) * plane.normal[0]
-                  + (orig[1] - plane.point[1]) * plane.normal[1]
-                  + (orig[2] - plane.point[2]) * plane.normal[2];
-            let denom = dir[0] * plane.normal[0]
-                      + dir[1] * plane.normal[1]
-                      + dir[2] * plane.normal[2];
+            let d = dot(sub(orig, plane.point), plane.normal);
+            let denom = dot(dir, plane.normal);
             let t_plane = if denom.abs() > 1e-8 { -d / denom } else { -1.0 };
+            let limit = best.map_or(max_t, |(bt, _, _)| bt.min(max_t));
             if d > 0.0 {
                 raycast_bsp_recursive(front, orig, dir, max_t, best);
-                if t_plane > 0.0 && t_plane <= max_t {
+                if t_plane > 0.0 && t_plane <= limit {
                     raycast_bsp_recursive(back, orig, dir, max_t, best);
                 }
             } else {
                 raycast_bsp_recursive(back, orig, dir, max_t, best);
-                if t_plane > 0.0 && t_plane <= max_t {
+                if t_plane > 0.0 && t_plane <= limit {
                     raycast_bsp_recursive(front, orig, dir, max_t, best);
                 }
             }
@@ -794,25 +1070,16 @@ fn raycast_bsp_recursive(
     }
 }
 
-fn raycast_bsp(
+#[inline]
+fn raycast_bsp_dir(
     root: &render::BspNode,
     orig: [f32; 3],
-    delta: [f32; 3],
-) -> Option<([f32; 3], [f32; 3], u128)> {
-    let len_sq = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
-    if len_sq < 1e-12 { return None; }
-    let len = len_sq.sqrt();
-    let dir = [delta[0] / len, delta[1] / len, delta[2] / len];
+    dir: [f32; 3],
+    max_t: f32,
+) -> Option<(f32, [f32; 3], u128)> {
     let mut best: Option<(f32, [f32; 3], u128)> = None;
-    raycast_bsp_recursive(root, orig, dir, len, &mut best);
-    best.map(|(t, n, oid)| {
-        let hit = [
-            orig[0] + dir[0] * t,
-            orig[1] + dir[1] * t,
-            orig[2] + dir[2] * t,
-        ];
-        (hit, n, oid)
-    })
+    raycast_bsp_recursive(root, orig, dir, max_t, &mut best);
+    best
 }
 
 fn handle_collision_reflect(
@@ -820,8 +1087,9 @@ fn handle_collision_reflect(
     axis: usize,
     combined_bounce: f32,
 ) {
-    let sum: f32 = obj.force_vectors.iter().map(|f| f[axis]).sum();
+    let mut sum = 0.0f32;
     for f in obj.force_vectors.iter_mut() {
+        sum += f[axis];
         f[axis] = 0.0;
     }
     if combined_bounce > 0.0 && sum.abs() > 1e-8 {
@@ -831,25 +1099,24 @@ fn handle_collision_reflect(
     }
 }
 
+#[inline]
 fn rotation_matrix(pitch_deg: f32, yaw_deg: f32, roll_deg: f32) -> [[f32; 3]; 3] {
-    let p = pitch_deg.to_radians();
-    let y = yaw_deg.to_radians();
-    let r = roll_deg.to_radians();
-    let (cp, sp) = (p.cos(), p.sin());
-    let (cy, sy) = (y.cos(), y.sin());
-    let (cr, sr) = (r.cos(), r.sin());
+    let (sp, cp) = pitch_deg.to_radians().sin_cos();
+    let (sy, cy) = yaw_deg.to_radians().sin_cos();
+    let (sr, cr) = roll_deg.to_radians().sin_cos();
     [
         [cy * cr + sy * sp * sr, -cy * sr + sy * sp * cr, sy * cp],
-        [cp * sr,                 cp * cr,                -sp],
+        [cp * sr, cp * cr, -sp],
         [-sy * cr + cy * sp * sr, sy * sr + cy * sp * cr, cy * cp],
     ]
 }
 
+#[inline]
 fn apply_rotation(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     [
-        m[0][0]*v[0] + m[0][1]*v[1] + m[0][2]*v[2],
-        m[1][0]*v[0] + m[1][1]*v[1] + m[1][2]*v[2],
-        m[2][0]*v[0] + m[2][1]*v[1] + m[2][2]*v[2],
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
     ]
 }
 
@@ -858,8 +1125,14 @@ fn compute_rotated_vertices(obj: &Dynamic_physics_components) -> Vec<[f32; 3]> {
         return vec![[0.0, 0.0, 0.0]];
     }
     let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
-    let rot = if has_rot { Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll)) } else { None };
-    let mut locals: Vec<[f32; 3]> = obj.vertices.chunks_exact(3)
+    let rot = if has_rot {
+        Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll))
+    } else {
+        None
+    };
+    let mut locals: Vec<[f32; 3]> = obj
+        .vertices
+        .chunks_exact(3)
         .map(|c| [c[0], c[1], c[2]])
         .collect();
     locals.sort_unstable_by(|a, b| {
@@ -872,9 +1145,12 @@ fn compute_rotated_vertices(obj: &Dynamic_physics_components) -> Vec<[f32; 3]> {
             && a[1].to_bits() == b[1].to_bits()
             && a[2].to_bits() == b[2].to_bits()
     });
-    locals.into_iter().map(|v| {
-        if let Some(r) = &rot { apply_rotation(r, v) } else { v }
-    }).collect()
+    if let Some(r) = rot {
+        for v in &mut locals {
+            *v = apply_rotation(&r, *v);
+        }
+    }
+    locals
 }
 
 fn compute_world_aabb(obj: &Dynamic_physics_components) -> ([f32; 3], [f32; 3]) {
@@ -882,21 +1158,34 @@ fn compute_world_aabb(obj: &Dynamic_physics_components) -> ([f32; 3], [f32; 3]) 
         return ([obj.x, obj.y, obj.z], [obj.x, obj.y, obj.z]);
     }
     let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
-    let rot = if has_rot { Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll)) } else { None };
+    let rot = if has_rot {
+        Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll))
+    } else {
+        None
+    };
     let mut mn = [f32::INFINITY; 3];
     let mut mx = [f32::NEG_INFINITY; 3];
     for c in obj.vertices.chunks_exact(3) {
         let local = [c[0], c[1], c[2]];
-        let r = if let Some(rm) = &rot { apply_rotation(rm, local) } else { local };
-        let w = [r[0] + obj.x, r[1] + obj.y, r[2] + obj.z];
-        for k in 0..3 {
-            if w[k] < mn[k] { mn[k] = w[k]; }
-            if w[k] > mx[k] { mx[k] = w[k]; }
-        }
+        let r = if let Some(ref rm) = rot {
+            apply_rotation(rm, local)
+        } else {
+            local
+        };
+        let wx = r[0] + obj.x;
+        let wy = r[1] + obj.y;
+        let wz = r[2] + obj.z;
+        if wx < mn[0] { mn[0] = wx; }
+        if wx > mx[0] { mx[0] = wx; }
+        if wy < mn[1] { mn[1] = wy; }
+        if wy > mx[1] { mx[1] = wy; }
+        if wz < mn[2] { mn[2] = wz; }
+        if wz > mx[2] { mx[2] = wz; }
     }
     (mn, mx)
 }
 
+#[inline]
 fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
     let ab = sub(b, a);
     let ac = sub(c, a);
@@ -904,12 +1193,16 @@ fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3])
 
     let d1 = dot(ab, ap);
     let d2 = dot(ac, ap);
-    if d1 <= 0.0 && d2 <= 0.0 { return a; }
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
 
     let bp = sub(p, b);
     let d3 = dot(ab, bp);
     let d4 = dot(ac, bp);
-    if d3 >= 0.0 && d4 <= d3 { return b; }
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
 
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
@@ -920,7 +1213,9 @@ fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3])
     let cp = sub(p, c);
     let d5 = dot(ab, cp);
     let d6 = dot(ac, cp);
-    if d6 >= 0.0 && d5 <= d6 { return c; }
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
 
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
@@ -931,7 +1226,11 @@ fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3])
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-        return [b[0] + (c[0] - b[0]) * w, b[1] + (c[1] - b[1]) * w, b[2] + (c[2] - b[2]) * w];
+        return [
+            b[0] + (c[0] - b[0]) * w,
+            b[1] + (c[1] - b[1]) * w,
+            b[2] + (c[2] - b[2]) * w,
+        ];
     }
 
     let denom = 1.0 / (va + vb + vc);
@@ -944,29 +1243,40 @@ fn closest_point_on_triangle(p: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3])
     ]
 }
 
-fn sat_overlap_on_axis(
-    axis: [f32; 3],
-    a0: [f32; 3], a1: [f32; 3], a2: [f32; 3],
-    b0: [f32; 3], b1: [f32; 3], b2: [f32; 3],
+#[inline]
+fn sat_overlap_on_unit_axis(
+    n: [f32; 3],
+    a0: [f32; 3],
+    a1: [f32; 3],
+    a2: [f32; 3],
+    b0: [f32; 3],
+    b1: [f32; 3],
+    b2: [f32; 3],
 ) -> Option<f32> {
-    let len = length(axis);
-    if len < 1e-7 { return Some(f32::INFINITY); }
-    let n = [axis[0] / len, axis[1] / len, axis[2] / len];
-
-    let pa0 = dot(a0, n); let pa1 = dot(a1, n); let pa2 = dot(a2, n);
+    let pa0 = dot(a0, n);
+    let pa1 = dot(a1, n);
+    let pa2 = dot(a2, n);
     let min_a = pa0.min(pa1).min(pa2);
     let max_a = pa0.max(pa1).max(pa2);
 
-    let pb0 = dot(b0, n); let pb1 = dot(b1, n); let pb2 = dot(b2, n);
+    let pb0 = dot(b0, n);
+    let pb1 = dot(b1, n);
+    let pb2 = dot(b2, n);
     let min_b = pb0.min(pb1).min(pb2);
     let max_b = pb0.max(pb1).max(pb2);
 
     let overlap = max_a.min(max_b) - min_a.max(min_b);
-    if overlap <= 0.0 { None } else { Some(overlap) }
+    if overlap <= 0.0 {
+        None
+    } else {
+        Some(overlap)
+    }
 }
 
 fn tri_tri_mtv(
-    a0: [f32; 3], a1: [f32; 3], a2: [f32; 3],
+    a0: [f32; 3],
+    a1: [f32; 3],
+    a2: [f32; 3],
     tri: &StaticMeshTri,
 ) -> Option<([f32; 3], f32)> {
     let ea0 = sub(a1, a0);
@@ -980,29 +1290,43 @@ fn tri_tri_mtv(
     let na = cross(ea0, ea1);
     let nb = tri.normal;
 
-    let mut axes: Vec<[f32; 3]> = Vec::with_capacity(11);
-    axes.push(na);
-    axes.push(nb);
-    for ea in [ea0, ea1, ea2] {
-        for eb in [eb0, eb1, eb2] {
-            axes.push(cross(ea, eb));
-        }
-    }
+    let axes: [[f32; 3]; 11] = [
+        na,
+        nb,
+        cross(ea0, eb0),
+        cross(ea0, eb1),
+        cross(ea0, eb2),
+        cross(ea1, eb0),
+        cross(ea1, eb1),
+        cross(ea1, eb2),
+        cross(ea2, eb0),
+        cross(ea2, eb1),
+        cross(ea2, eb2),
+    ];
 
-    let center_a = [(a0[0] + a1[0] + a2[0]) / 3.0, (a0[1] + a1[1] + a2[1]) / 3.0, (a0[2] + a1[2] + a2[2]) / 3.0];
-    let center_b = [(tri.v0[0] + tri.v1[0] + tri.v2[0]) / 3.0, (tri.v0[1] + tri.v1[1] + tri.v2[1]) / 3.0, (tri.v0[2] + tri.v1[2] + tri.v2[2]) / 3.0];
+    let center_a = [
+        (a0[0] + a1[0] + a2[0]) * (1.0 / 3.0),
+        (a0[1] + a1[1] + a2[1]) * (1.0 / 3.0),
+        (a0[2] + a1[2] + a2[2]) * (1.0 / 3.0),
+    ];
+    let center_b = [
+        (tri.v0[0] + tri.v1[0] + tri.v2[0]) * (1.0 / 3.0),
+        (tri.v0[1] + tri.v1[1] + tri.v2[1]) * (1.0 / 3.0),
+        (tri.v0[2] + tri.v1[2] + tri.v2[2]) * (1.0 / 3.0),
+    ];
     let ab_dir = sub(center_a, center_b);
 
     let mut min_depth = f32::INFINITY;
     let mut best_axis = nb;
 
     for ax in axes {
-        let len = length(ax);
-        if len < 1e-7 { continue; }
-        let mut n = [ax[0] / len, ax[1] / len, ax[2] / len];
-        let Some(ov) = sat_overlap_on_axis(n, a0, a1, a2, tri.v0, tri.v1, tri.v2) else {
-            return None;
-        };
+        let len_sq = length_sq(ax);
+        if len_sq < 1e-14 {
+            continue;
+        }
+        let inv_len = 1.0 / len_sq.sqrt();
+        let mut n = [ax[0] * inv_len, ax[1] * inv_len, ax[2] * inv_len];
+        let ov = sat_overlap_on_unit_axis(n, a0, a1, a2, tri.v0, tri.v1, tri.v2)?;
         if dot(n, ab_dir) < 0.0 {
             n = [-n[0], -n[1], -n[2]];
         }
@@ -1025,18 +1349,23 @@ fn push_out_by_mesh(
     bounces: &HashMap<u128, f32>,
 ) {
     const MAX_ITERATIONS: u32 = 2;
-    const PUSH_GAIN: f32 = 0.05;      
-    const MAX_PUSH_STEP: f32 = 0.02; 
+    const PUSH_GAIN: f32 = 0.05;
+    const MAX_PUSH_STEP: f32 = 0.02;
     const MIN_DEPTH: f32 = 1e-4;
     if obj.vertices.len() < 9 || static_tris.is_empty() {
         return;
     }
 
-    for _ in 0..MAX_ITERATIONS {
-        let (obj_min, obj_max) = compute_world_aabb(obj);
-        let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
-        let rot = if has_rot { Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll)) } else { None };
+    let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
+    let rot = if has_rot {
+        Some(rotation_matrix(obj.pitch, obj.yaw, obj.roll))
+    } else {
+        None
+    };
 
+    for _ in 0..MAX_ITERATIONS {
+        let mut obj_min = [f32::INFINITY; 3];
+        let mut obj_max = [f32::NEG_INFINITY; 3];
         let mut push_vec = [0.0f32; 3];
         let mut max_depth = 0.0f32;
         let mut hit_oid: Option<u128> = None;
@@ -1046,7 +1375,7 @@ fn push_out_by_mesh(
             let mut a0 = [chunk[0], chunk[1], chunk[2]];
             let mut a1 = [chunk[3], chunk[4], chunk[5]];
             let mut a2 = [chunk[6], chunk[7], chunk[8]];
-            if let Some(rm) = &rot {
+            if let Some(ref rm) = rot {
                 a0 = apply_rotation(rm, a0);
                 a1 = apply_rotation(rm, a1);
                 a2 = apply_rotation(rm, a2);
@@ -1055,22 +1384,37 @@ fn push_out_by_mesh(
             a1 = [a1[0] + obj.x, a1[1] + obj.y, a1[2] + obj.z];
             a2 = [a2[0] + obj.x, a2[1] + obj.y, a2[2] + obj.z];
 
-            let t_min = [a0[0].min(a1[0]).min(a2[0]), a0[1].min(a1[1]).min(a2[1]), a0[2].min(a1[2]).min(a2[2])];
-            let t_max = [a0[0].max(a1[0]).max(a2[0]), a0[1].max(a1[1]).max(a2[1]), a0[2].max(a1[2]).max(a2[2])];
+            let t_min = [
+                a0[0].min(a1[0]).min(a2[0]),
+                a0[1].min(a1[1]).min(a2[1]),
+                a0[2].min(a1[2]).min(a2[2]),
+            ];
+            let t_max = [
+                a0[0].max(a1[0]).max(a2[0]),
+                a0[1].max(a1[1]).max(a2[1]),
+                a0[2].max(a1[2]).max(a2[2]),
+            ];
+
+            for k in 0..3 {
+                if t_min[k] < obj_min[k] { obj_min[k] = t_min[k]; }
+                if t_max[k] > obj_max[k] { obj_max[k] = t_max[k]; }
+            }
 
             for st in static_tris {
-                if t_max[0] < st.min[0] || t_min[0] > st.max[0]
-                    || t_max[1] < st.min[1] || t_min[1] > st.max[1]
-                    || t_max[2] < st.min[2] || t_min[2] > st.max[2]
+                if t_max[0] < st.min[0]
+                    || t_min[0] > st.max[0]
+                    || t_max[1] < st.min[1]
+                    || t_min[1] > st.max[1]
+                    || t_max[2] < st.min[2]
+                    || t_min[2] > st.max[2]
                 {
                     continue;
                 }
 
                 if let Some((axis, depth)) = tri_tri_mtv(a0, a1, a2, st) {
-                    let v = [axis[0] * depth, axis[1] * depth, axis[2] * depth];
                     if depth > max_depth {
                         max_depth = depth;
-                        push_vec = v;
+                        push_vec = [axis[0] * depth, axis[1] * depth, axis[2] * depth];
                         hit_oid = Some(st.oid);
                         hit_normal = axis;
                     }
@@ -1085,18 +1429,24 @@ fn push_out_by_mesh(
                 (obj_min[2] + obj_max[2]) * 0.5,
             ];
             let radius = length(sub(obj_max, obj_min)) * 0.5;
+            let radius_sq = radius * radius;
             for st in static_tris {
-                if obj_max[0] < st.min[0] || obj_min[0] > st.max[0]
-                    || obj_max[1] < st.min[1] || obj_min[1] > st.max[1]
-                    || obj_max[2] < st.min[2] || obj_min[2] > st.max[2]
+                if obj_max[0] < st.min[0]
+                    || obj_min[0] > st.max[0]
+                    || obj_max[1] < st.min[1]
+                    || obj_min[1] > st.max[1]
+                    || obj_max[2] < st.min[2]
+                    || obj_min[2] > st.max[2]
                 {
                     continue;
                 }
                 let cp = closest_point_on_triangle(center, st.v0, st.v1, st.v2);
                 let delta = sub(center, cp);
-                let dist = length(delta);
-                if dist < radius && dist > 1e-6 {
-                    let n = [delta[0] / dist, delta[1] / dist, delta[2] / dist];
+                let dist_sq = length_sq(delta);
+                if dist_sq < radius_sq && dist_sq > 1e-12 {
+                    let dist = dist_sq.sqrt();
+                    let inv_d = 1.0 / dist;
+                    let n = [delta[0] * inv_d, delta[1] * inv_d, delta[2] * inv_d];
                     let depth = radius - dist;
                     if depth > max_depth {
                         max_depth = depth;
@@ -1108,20 +1458,23 @@ fn push_out_by_mesh(
             }
         }
 
-        let Some(oid) = hit_oid else { break; };
-        let p_len = length(push_vec);
-        if p_len > MIN_DEPTH {
-            let dir = [push_vec[0] / p_len, push_vec[1] / p_len, push_vec[2] / p_len];
-            let step = (p_len * PUSH_GAIN).min(MAX_PUSH_STEP);
-            obj.x += dir[0] * step;
-            obj.y += dir[1] * step;
-            obj.z += dir[2] * step;
+        let Some(oid) = hit_oid else {
+            break;
+        };
+        let p_len_sq = length_sq(push_vec);
+        if p_len_sq > MIN_DEPTH * MIN_DEPTH {
+            let p_len = p_len_sq.sqrt();
+            let step = (p_len * PUSH_GAIN).min(MAX_PUSH_STEP) / p_len;
+            obj.x += push_vec[0] * step;
+            obj.y += push_vec[1] * step;
+            obj.z += push_vec[2] * step;
         }
         obj.Add_impact(oid);
 
-        let n_len = length(hit_normal);
-        if n_len > 1e-6 {
-            let n = [hit_normal[0] / n_len, hit_normal[1] / n_len, hit_normal[2] / n_len];
+        let n_len_sq = length_sq(hit_normal);
+        if n_len_sq > 1e-12 {
+            let inv_n = 1.0 / n_len_sq.sqrt();
+            let n = [hit_normal[0] * inv_n, hit_normal[1] * inv_n, hit_normal[2] * inv_n];
             let surf_bounce = bounces.get(&oid).copied().unwrap_or(1.0).max(0.0);
             let combined_bounce = obj.Get_bounce() * surf_bounce;
 
@@ -1137,7 +1490,8 @@ fn push_out_by_mesh(
             }
             if combined_bounce > 0.0 && normal_vel < -1e-6 {
                 let ref_mag = -normal_vel * combined_bounce;
-                obj.force_vectors.push([n[0] * ref_mag, n[1] * ref_mag, n[2] * ref_mag]);
+                obj.force_vectors
+                    .push([n[0] * ref_mag, n[1] * ref_mag, n[2] * ref_mag]);
             }
         }
     }
@@ -1152,10 +1506,13 @@ fn depenetrate_object(
     const MARGIN: f32 = 0.01;
     const ITERATIONS: u32 = 2;
 
-    let directions: [[f32; 3]; 6] = [
-        [ 1.0,  0.0,  0.0], [-1.0,  0.0,  0.0],
-        [ 0.0,  1.0,  0.0], [ 0.0, -1.0,  0.0],
-        [ 0.0,  0.0,  1.0], [ 0.0,  0.0, -1.0],
+    const DIRECTIONS: [[f32; 3]; 6] = [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.0, -1.0],
     ];
 
     for _ in 0..ITERATIONS {
@@ -1164,18 +1521,12 @@ fn depenetrate_object(
         for rv in rotated_verts {
             let v_world = [rv[0] + obj.x, rv[1] + obj.y, rv[2] + obj.z];
 
-            for dir in &directions {
-                let d = [dir[0] * PROBE, dir[1] * PROBE, dir[2] * PROBE];
-                if let Some((hit, normal, _)) = raycast_bsp(root, v_world, d) {
-                    let dist = ((hit[0] - v_world[0]).powi(2)
-                              + (hit[1] - v_world[1]).powi(2)
-                              + (hit[2] - v_world[2]).powi(2)).sqrt();
-                    let dot_n = dir[0] * normal[0] + dir[1] * normal[1] + dir[2] * normal[2];
-
-                    if dot_n > 0.0 && dist < PROBE {
+            for &dir in &DIRECTIONS {
+                if let Some((dist, normal, _)) = raycast_bsp_dir(root, v_world, dir, PROBE) {
+                    if dot(dir, normal) > 0.0 && dist < PROBE {
                         let needed = dist + MARGIN;
                         if best.map_or(true, |(bd, _)| needed > bd) {
-                            best = Some((needed, *dir));
+                            best = Some((needed, dir));
                         }
                     }
                 }
@@ -1201,30 +1552,29 @@ fn try_collide_axis(
     delta: f32,
     rotated_verts: &[[f32; 3]],
 ) -> bool {
-    if delta.abs() < 1e-8 { return false; }
+    let abs_delta = delta.abs();
+    if abs_delta < 1e-8 {
+        return false;
+    }
 
+    let sign = delta.signum();
     let mut dir = [0.0f32; 3];
-    dir[axis] = delta;
+    dir[axis] = sign;
 
     let mut min_t = f32::INFINITY;
     let mut hit_oid: Option<u128> = None;
-    let mut any_hit = false;
 
     for rv in rotated_verts {
         let v_world = [rv[0] + obj.x, rv[1] + obj.y, rv[2] + obj.z];
-        if let Some((hp, _, oid)) = raycast_bsp(root, v_world, dir) {
-            let t = ((hp[0] - v_world[0]).powi(2)
-                   + (hp[1] - v_world[1]).powi(2)
-                   + (hp[2] - v_world[2]).powi(2)).sqrt();
-            if !any_hit || t < min_t {
-                any_hit = true;
+        if let Some((t, _, oid)) = raycast_bsp_dir(root, v_world, dir, abs_delta) {
+            if t < min_t {
                 min_t = t;
                 hit_oid = Some(oid);
             }
         }
     }
 
-    if !any_hit {
+    let Some(oid) = hit_oid else {
         match axis {
             0 => obj.x += delta,
             1 => obj.y += delta,
@@ -1232,9 +1582,9 @@ fn try_collide_axis(
             _ => {}
         }
         return false;
-    }
+    };
 
-    let move_by = delta.signum() * (min_t - 0.01).max(0.0);
+    let move_by = sign * (min_t - 0.01).max(0.0);
     match axis {
         0 => obj.x += move_by,
         1 => obj.y += move_by,
@@ -1242,45 +1592,63 @@ fn try_collide_axis(
         _ => {}
     }
 
-    if let Some(oid) = hit_oid {
-        if oid != u128::MAX { obj.Add_impact(oid); }
-        let surf_bounce = if oid != u128::MAX {
-            bounces.get(&oid).copied().unwrap_or(1.0).max(0.0)
-        } else { 1.0 };
-        let combined = obj.Get_bounce() * surf_bounce;
-        handle_collision_reflect(obj, axis, combined);
+    if oid != u128::MAX {
+        obj.Add_impact(oid);
     }
+    let surf_bounce = if oid != u128::MAX {
+        bounces.get(&oid).copied().unwrap_or(1.0).max(0.0)
+    } else {
+        1.0
+    };
+    let combined = obj.Get_bounce() * surf_bounce;
+    handle_collision_reflect(obj, axis, combined);
 
     true
 }
 
-fn resolve_dynamic_collisions(queue: &mut Vec<Dynamic_physics_components>) {
+fn resolve_dynamic_collisions(queue: &mut [Dynamic_physics_components]) {
     let n = queue.len();
-    if n < 2 { return; }
+    if n < 2 {
+        return;
+    }
 
-    let active: Vec<bool> = queue.iter()
-        .map(|o| o.properties.get("collision").map(|v| v == "1").unwrap_or(false))
-        .collect();
+    let mut active_indices = Vec::with_capacity(n);
+    let mut aabbs = Vec::with_capacity(n);
+    for (idx, o) in queue.iter().enumerate() {
+        if has_collision(&o.properties) {
+            active_indices.push(idx);
+            aabbs.push(compute_world_aabb(o));
+        }
+    }
 
-    let aabbs: Vec<([f32; 3], [f32; 3])> = queue.iter().map(compute_world_aabb).collect();
-
-    for i in 0..n {
-        if !active[i] { continue; }
-        for j in (i + 1)..n {
-            if !active[j] { continue; }
-
-            let (a_min, a_max) = aabbs[i];
-            let (b_min, b_max) = aabbs[j];
+    let m = active_indices.len();
+    for ai in 0..m {
+        let i = active_indices[ai];
+        let (a_min, a_max) = aabbs[ai];
+        for aj in (ai + 1)..m {
+            let (b_min, b_max) = aabbs[aj];
 
             let ox = a_max[0].min(b_max[0]) - a_min[0].max(b_min[0]);
+            if ox <= 0.0 {
+                continue;
+            }
             let oy = a_max[1].min(b_max[1]) - a_min[1].max(b_min[1]);
+            if oy <= 0.0 {
+                continue;
+            }
             let oz = a_max[2].min(b_max[2]) - a_min[2].max(b_min[2]);
+            if oz <= 0.0 {
+                continue;
+            }
 
-            if ox <= 0.0 || oy <= 0.0 || oz <= 0.0 { continue; }
-
-            let (axis, depth) = if ox <= oy && ox <= oz { (0usize, ox) }
-                                else if oy <= oz { (1usize, oy) }
-                                else { (2usize, oz) };
+            let j = active_indices[aj];
+            let (axis, depth) = if ox <= oy && ox <= oz {
+                (0usize, ox)
+            } else if oy <= oz {
+                (1usize, oy)
+            } else {
+                (2usize, oz)
+            };
 
             let ca = (a_min[axis] + a_max[axis]) * 0.5;
             let cb = (b_min[axis] + b_max[axis]) * 0.5;
@@ -1293,15 +1661,27 @@ fn resolve_dynamic_collisions(queue: &mut Vec<Dynamic_physics_components>) {
             let mi = oi.Get_mass();
             let mj = oj.Get_mass();
             let total = mi + mj;
-            if total <= 1e-8 { continue; }
+            if total <= 1e-8 {
+                continue;
+            }
 
-            let share_i = mj / total;
-            let share_j = mi / total;
+            let inv_total = 1.0 / total;
+            let share_i = mj * inv_total;
+            let share_j = mi * inv_total;
 
             match axis {
-                0 => { oi.x -= sign * depth * share_i; oj.x += sign * depth * share_j; }
-                1 => { oi.y -= sign * depth * share_i; oj.y += sign * depth * share_j; }
-                2 => { oi.z -= sign * depth * share_i; oj.z += sign * depth * share_j; }
+                0 => {
+                    oi.x -= sign * depth * share_i;
+                    oj.x += sign * depth * share_j;
+                }
+                1 => {
+                    oi.y -= sign * depth * share_i;
+                    oj.y += sign * depth * share_j;
+                }
+                2 => {
+                    oi.z -= sign * depth * share_i;
+                    oj.z += sign * depth * share_j;
+                }
                 _ => {}
             }
 
@@ -1309,17 +1689,25 @@ fn resolve_dynamic_collisions(queue: &mut Vec<Dynamic_physics_components>) {
             let vj: f32 = oj.force_vectors.iter().map(|f| f[axis]).sum();
 
             let approaching = (sign > 0.0 && vi > vj) || (sign < 0.0 && vi < vj);
-            if !approaching { continue; }
+            if !approaching {
+                continue;
+            }
 
             let combined_bounce = oi.Get_bounce() * oj.Get_bounce();
-            let v_avg = (mi * vi + mj * vj) / total;
+            let v_avg = (mi * vi + mj * vj) * inv_total;
             let vi_new = v_avg + combined_bounce * (vj - vi) * share_i;
             let vj_new = v_avg + combined_bounce * (vi - vj) * share_j;
 
-            for f in oi.force_vectors.iter_mut() { f[axis] = 0.0; }
-            for f in oj.force_vectors.iter_mut() { f[axis] = 0.0; }
-            let mut fi = [0.0f32; 3]; fi[axis] = vi_new;
-            let mut fj = [0.0f32; 3]; fj[axis] = vj_new;
+            for f in oi.force_vectors.iter_mut() {
+                f[axis] = 0.0;
+            }
+            for f in oj.force_vectors.iter_mut() {
+                f[axis] = 0.0;
+            }
+            let mut fi = [0.0f32; 3];
+            fi[axis] = vi_new;
+            let mut fj = [0.0f32; 3];
+            fj[axis] = vj_new;
             oi.force_vectors.push(fi);
             oj.force_vectors.push(fj);
         }
@@ -1327,13 +1715,27 @@ fn resolve_dynamic_collisions(queue: &mut Vec<Dynamic_physics_components>) {
 }
 
 pub fn Update_physics() {
+    let current_phys_tick = tick_system::Get_current_physics_tick();
+
+    {
+        let mut last = LAST_PHYSICS_TICK.lock().unwrap();
+        match *last {
+            None => {
+                *last = Some(current_phys_tick);
+                return;
+            }
+            Some(prev) if current_phys_tick <= prev => return,
+            Some(_) => *last = Some(current_phys_tick),
+        }
+    }
+
     let (g, resistance_air) = {
         let e = super::Earth.lock().unwrap();
         (e.g, e.resistance_in_air)
     };
 
     let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32;
-    let dt = tick_ms / 1000.0;
+    let dt = tick_ms * 0.001;
 
     let bsp_guard = PHYSICS_BSP_ROOT.lock().unwrap();
     let static_tris_guard = STATIC_MESH_TRIS.lock().unwrap();
@@ -1341,14 +1743,14 @@ pub fn Update_physics() {
     let bounces_guard = PHYSICS_OBJECT_BOUNCES.lock().unwrap();
     let mut queue = Physics_queue.lock().unwrap();
 
+    let current_tick = tick_system::Get_current_tick();
+    let bsp_root = bsp_guard.as_deref();
+
     for obj in queue.iter_mut() {
-        let current_tick = tick_system::Get_current_tick();
         obj.update_animations(current_tick, dt);
 
         let mass = obj.Get_mass();
-
-        let was_in_contact = !obj.impact_with.is_empty();
-        let prev_avg_surface_resistance: Option<f32> = if was_in_contact {
+        let prev_avg_surface_resistance: Option<f32> = if !obj.impact_with.is_empty() {
             let mut total = 0.0f32;
             let mut count = 0usize;
             for oid in &obj.impact_with {
@@ -1357,14 +1759,17 @@ pub fn Update_physics() {
                     count += 1;
                 }
             }
-            if count > 0 { Some(total / count as f32) } else { None }
+            if count > 0 {
+                Some(total / count as f32)
+            } else {
+                None
+            }
         } else {
             None
         };
         obj.Clear_impacts();
 
         let obj_resistance = obj.Get_resistance();
-
         if let Some(avg_surface) = prev_avg_surface_resistance {
             if obj_resistance > 0.0 {
                 let friction_decay = (-avg_surface * obj_resistance / mass).exp();
@@ -1381,8 +1786,7 @@ pub fn Update_physics() {
             }
         }
 
-        let has_gravity = obj.properties.get("has_gravity").map(|v| v == "1").unwrap_or(false);
-        if has_gravity {
+        if obj.properties.get("has_gravity").map_or(false, |v| v == "1") {
             obj.force_vectors.push([0.0, -g * dt, 0.0]);
         }
 
@@ -1394,40 +1798,44 @@ pub fn Update_physics() {
         }
 
         let delta = [vel[0] * dt, vel[1] * dt, vel[2] * dt];
-        let collision = obj.properties.get("collision").map(|v| v == "1").unwrap_or(false);
+        let collision = has_collision(&obj.properties);
 
-        if collision && bsp_guard.is_some() {
-            let root = bsp_guard.as_ref().unwrap();
-            let rotated = compute_rotated_vertices(obj);
+        if let Some(root) = bsp_root {
+            if collision {
+                let rotated = compute_rotated_vertices(obj);
+                depenetrate_object(obj, root, &rotated);
 
-            depenetrate_object(obj, root, &rotated);
+                if delta[1].abs() > 1e-8 {
+                    try_collide_axis(obj, root, &bounces_guard, 1, delta[1], &rotated);
+                }
+                if delta[0].abs() > 1e-8 {
+                    try_collide_axis(obj, root, &bounces_guard, 0, delta[0], &rotated);
+                }
+                if delta[2].abs() > 1e-8 {
+                    try_collide_axis(obj, root, &bounces_guard, 2, delta[2], &rotated);
+                }
 
-            if delta[1].abs() > 1e-8 {
-                try_collide_axis(obj, root, &bounces_guard, 1, delta[1], &rotated);
+                push_out_by_mesh(obj, &static_tris_guard, &bounces_guard);
+            } else {
+                obj.x += delta[0];
+                obj.y += delta[1];
+                obj.z += delta[2];
             }
-            if delta[0].abs() > 1e-8 {
-                try_collide_axis(obj, root, &bounces_guard, 0, delta[0], &rotated);
-            }
-            if delta[2].abs() > 1e-8 {
-                try_collide_axis(obj, root, &bounces_guard, 2, delta[2], &rotated);
-            }
-
-            push_out_by_mesh(obj, &static_tris_guard, &bounces_guard);
         } else {
             obj.x += delta[0];
             obj.y += delta[1];
             obj.z += delta[2];
         }
 
-        obj.force_vectors.retain(|f| f[0].abs() + f[1].abs() + f[2].abs() > 1e-4);
+        obj.force_vectors
+            .retain(|f| f[0].abs() + f[1].abs() + f[2].abs() > 1e-4);
     }
 
     resolve_dynamic_collisions(&mut queue);
 
-    if bsp_guard.is_some() {
+    if bsp_root.is_some() {
         for obj in queue.iter_mut() {
-            let collision = obj.properties.get("collision").map(|v| v == "1").unwrap_or(false);
-            if collision {
+            if has_collision(&obj.properties) {
                 push_out_by_mesh(obj, &static_tris_guard, &bounces_guard);
             }
         }
