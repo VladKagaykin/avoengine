@@ -8,7 +8,6 @@ pub mod tick_system;
 pub mod gltf_parser;
 pub mod physics;
 pub mod sound;
-pub mod render_opengl;
 
 // структура настроек движка
 pub struct Settings {
