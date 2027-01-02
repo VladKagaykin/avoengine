@@ -1,6 +1,7 @@
 use super::*;
-use super::{Screen, Draw_components, Static_scene};
+use super::{Draw_components, Static_scene};
 use super::{tick_system, Engine_settings, gltf_parser};
+
 use gl::types::*;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -9,6 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 pub static RENDER_THREADS: AtomicUsize = AtomicUsize::new(1);
 pub static BSP_ROOT: Mutex<Option<Box<BspNode>>> = Mutex::new(None);
 pub static USE_OPENGL: AtomicBool = AtomicBool::new(true);
+pub static FRAME_RENDERED: AtomicBool = AtomicBool::new(false);
+
 pub static SKELETON_REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<gltf_parser::Skeleton_data>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 pub static NEXT_SKELETON_ID: AtomicU64 = AtomicU64::new(1);
@@ -38,13 +41,13 @@ out vec3 v_normal;
 out float v_alpha_test;
 flat out ivec2 v_voxel_range;
 void main() {
-    v_uv = a_uv;
-    v_color = a_color;
-    v_world_pos = a_world_pos;
-    v_normal = a_normal;
-    v_alpha_test = a_alpha_test;
-    v_voxel_range = a_voxel_range;
-    gl_Position = u_proj * vec4(a_pos, 1.0);
+v_uv = a_uv;
+v_color = a_color;
+v_world_pos = a_world_pos;
+v_normal = a_normal;
+v_alpha_test = a_alpha_test;
+v_voxel_range = a_voxel_range;
+gl_Position = u_proj * vec4(a_pos, 1.0);
 }
 "#;
 
@@ -64,49 +67,64 @@ uniform samplerBuffer u_light_dir_flags;
 uniform isamplerBuffer u_light_indices;
 out vec4 frag_color;
 void main() {
-    vec4 tex = (u_use_texture != 0) ? texture(u_texture, v_uv) : vec4(1.0);
-    float a = tex.a * v_color.a;
-    if (v_alpha_test > 0.0) {
-        if (a < v_alpha_test) discard;
-        a = 1.0;
-    }
-    vec3 n = normalize(v_normal);
-    vec3 p = v_world_pos + n * 0.001;
-    vec3 accum = vec3(0.0);
-    for (int i = 0; i < v_voxel_range.y; ++i) {
-        int idx = texelFetch(u_light_indices, v_voxel_range.x + i).x;
-        vec4 pp = texelFetch(u_light_pos_power, idx);
-        vec3 d = pp.xyz - p;
-        float dist_sq = dot(d, d);
-        if (dist_sq < 1e-4) continue;
-        float dist = sqrt(dist_sq);
-        vec3 dir = d / dist;
-        float ndotl = max(dot(dir, n), 0.0);
-        if (ndotl < 1e-4) continue;
-        vec4 cf = texelFetch(u_light_color_cone, idx);
-        vec4 df = texelFetch(u_light_dir_flags, idx);
-        if (df.w > 0.5) {
-            float cos_a = dot(-dir, df.xyz);
-            if (cos_a < cf.w) continue;
-        }
-        float attenuation = pp.w / (1.0 + dist_sq * 0.01);
-        accum += cf.rgb * (ndotl * attenuation);
-    }
-    vec3 light = min(u_ambient + accum, vec3(1.0));
-    frag_color = vec4(tex.rgb * v_color.rgb * light, a);
+vec4 tex = (u_use_texture != 0) ? texture(u_texture, v_uv) : vec4(1.0);
+float a = tex.a * v_color.a;
+if (v_alpha_test > 0.0) {
+if (a < v_alpha_test) discard;
+a = 1.0;
+}
+vec3 n = normalize(v_normal);
+vec3 p = v_world_pos + n * 0.001;
+vec3 accum = vec3(0.0);
+for (int i = 0; i < v_voxel_range.y; ++i) {
+int idx = texelFetch(u_light_indices, v_voxel_range.x + i).x;
+vec4 pp = texelFetch(u_light_pos_power, idx);
+vec3 d = pp.xyz - p;
+float dist_sq = dot(d, d);
+if (dist_sq < 1e-4) continue;
+float dist = sqrt(dist_sq);
+vec3 dir = d / dist;
+float ndotl = max(dot(dir, n), 0.0);
+if (ndotl < 1e-4) continue;
+vec4 cf = texelFetch(u_light_color_cone, idx);
+vec4 df = texelFetch(u_light_dir_flags, idx);
+if (df.w > 0.5) {
+float cos_a = dot(-dir, df.xyz);
+if (cos_a < cf.w) continue;
+}
+float attenuation = pp.w / (1.0 + dist_sq * 0.01);
+accum += cf.rgb * (ndotl * attenuation);
+}
+vec3 light = min(u_ambient + accum, vec3(1.0));
+frag_color = vec4(tex.rgb * v_color.rgb * light, a);
 }
 "#;
+
+pub static Active_vertex_shader: LazyLock<Mutex<String>> =
+    LazyLock::new(|| Mutex::new(DEFAULT_VERTEX_SHADER.to_string()));
+pub static Active_fragment_shader: LazyLock<Mutex<String>> =
+    LazyLock::new(|| Mutex::new(DEFAULT_FRAGMENT_SHADER.to_string()));
+
+pub fn Compile_shader(vertex_src: &str, fragment_src: &str) -> Result<(), String> {
+    {
+        let mut vs = Active_vertex_shader.lock().unwrap();
+        let mut fs = Active_fragment_shader.lock().unwrap();
+        *vs = vertex_src.to_string();
+        *fs = fragment_src.to_string();
+    }
+    Set_shader(vertex_src, fragment_src)
+}
 
 struct GlState {
     initialized: bool,
     vao: GLuint,
     vbo: GLuint,
     program: GLuint,
-    fbo: GLuint,
-    fbo_color: GLuint,
-    fbo_depth: GLuint,
-    fbo_w: usize,
-    fbo_h: usize,
+    cache_fbo: GLuint,
+    cache_tex: GLuint,
+    cache_w: usize,
+    cache_h: usize,
+    cache_valid: bool,
     needs_shader_compile: bool,
     vertex_src: String,
     fragment_src: String,
@@ -118,11 +136,11 @@ static GL_STATE: LazyLock<Mutex<GlState>> = LazyLock::new(|| {
         vao: 0,
         vbo: 0,
         program: 0,
-        fbo: 0,
-        fbo_color: 0,
-        fbo_depth: 0,
-        fbo_w: 0,
-        fbo_h: 0,
+        cache_fbo: 0,
+        cache_tex: 0,
+        cache_w: 0,
+        cache_h: 0,
+        cache_valid: false,
         needs_shader_compile: true,
         vertex_src: DEFAULT_VERTEX_SHADER.to_string(),
         fragment_src: DEFAULT_FRAGMENT_SHADER.to_string(),
@@ -269,6 +287,7 @@ pub fn Set_shader(vertex_src: &str, fragment_src: &str) -> Result<(), String> {
     state.vertex_src = vertex_src.to_string();
     state.fragment_src = fragment_src.to_string();
     state.needs_shader_compile = true;
+
     if state.initialized {
         let prog = link_program(&state.vertex_src, &state.fragment_src)?;
         unsafe {
@@ -312,6 +331,7 @@ pub fn load_texture(path: &str) -> Option<Arc<Texture>> {
     if let Some(t) = cache.get(path) {
         return Some(Arc::clone(t));
     }
+
     let img = image::open(path).ok()?.to_rgba8();
     let (w, h) = img.dimensions();
     let mut pixels = Vec::with_capacity((w * h) as usize);
@@ -323,6 +343,7 @@ pub fn load_texture(path: &str) -> Option<Arc<Texture>> {
         }
         pixels.push(rgba);
     }
+
     let tex = Arc::new(Texture {
         width: w as usize,
         height: h as usize,
@@ -387,6 +408,7 @@ fn apply_rotation(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 
 pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
     let mut triangles = Vec::new();
+
     for obj in &objects {
         let props = Arc::new(obj.properties.clone());
         let uvs = props.get("uv").map(|s| parse_floats(s)).unwrap_or_default();
@@ -394,6 +416,7 @@ pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
         let alpha_test = props.get("alpha_test").and_then(|s| s.parse().ok()).unwrap_or(0u8);
         let rot_mat = rotation_matrix(obj.pitch, obj.yaw, obj.roll);
         let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
+
         for (tri_i, vertex) in (0..obj.vertices.len()).step_by(9).enumerate() {
             let uv_off = tri_i * 6;
             let tri_uvs = if uvs.len() >= uv_off + 6 {
@@ -401,6 +424,7 @@ pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
             } else {
                 [0.0; 6]
             };
+
             let mut verts = [0.0f32; 9];
             for v in 0..3 {
                 let p = [obj.vertices[vertex + v * 3], obj.vertices[vertex + v * 3 + 1], obj.vertices[vertex + v * 3 + 2]];
@@ -409,6 +433,7 @@ pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
                 verts[v * 3 + 1] = r[1] + obj.y;
                 verts[v * 3 + 2] = r[2] + obj.z;
             }
+
             triangles.push(render_triangle {
                 vertices: verts,
                 uvs: tri_uvs,
@@ -420,6 +445,7 @@ pub fn triangulation(objects: Vec<Draw_components>) -> Vec<render_triangle> {
             });
         }
     }
+
     triangles
 }
 
@@ -483,9 +509,11 @@ pub fn choose_split_plane(tris: &[render_triangle]) -> Option<Plane> {
     if tris.len() < min_leaf {
         return None;
     }
+
     let step = if tris.len() < full_scan_limit { 1 } else { tris.len() / full_scan_limit };
     let mut best_plane = None;
     let mut best_score = f32::INFINITY;
+
     for (i, tri) in tris.iter().enumerate() {
         if i % step != 0 { continue; }
         let Some(plane) = plane_from_triangle(tri) else { continue; };
@@ -496,6 +524,7 @@ pub fn choose_split_plane(tris: &[render_triangle]) -> Option<Plane> {
             best_plane = Some(plane);
         }
     }
+
     if let Some(plane) = best_plane {
         let stats = evaluate(&plane, tris, eps, split_weight);
         if stats.front == 0 || stats.back == 0 {
@@ -525,12 +554,14 @@ pub fn build_bsp(tris: Vec<render_triangle>, depth: u32) -> BspNode {
         (s.bsp_max_depth, s.bsp_epsilon)
     };
     let bounds = aabb_of(&tris);
+
     if depth >= max_depth {
         return BspNode::Leaf { bounds, triangles: tris };
     }
     let Some(plane) = choose_split_plane(&tris) else {
         return BspNode::Leaf { bounds, triangles: tris };
     };
+
     let (mut coplanar, mut front, mut back) = (Vec::new(), Vec::new(), Vec::new());
     for tri in tris {
         match classify(&tri, &plane, eps) {
@@ -543,6 +574,7 @@ pub fn build_bsp(tris: Vec<render_triangle>, depth: u32) -> BspNode {
             }
         }
     }
+
     BspNode::Internal {
         bounds,
         plane,
@@ -589,6 +621,7 @@ fn find_nearest_recursive<'a>(node: &'a BspNode, pos: [f32; 3], best: &mut Optio
     if point_aabb_dist_sq(pos, bounds) >= best.map_or(f32::INFINITY, |(_, d)| d) {
         return;
     }
+
     match node {
         BspNode::Leaf { triangles, .. } => {
             for t in triangles {
@@ -631,6 +664,7 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
         let s = Engine_settings.lock().unwrap();
         (s.spray_pixels_per_unit, s.spray_offset)
     };
+
     let (cam_pos, view_up) = {
         let cam = super::Camera.lock().unwrap();
         let pos = [cam.camera_x, cam.camera_y, cam.camera_z];
@@ -647,9 +681,11 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
         };
         (pos, vu)
     };
+
     if dot(n, sub(cam_pos, center_position)) < 0.0 {
         n = [-n[0], -n[1], -n[2]];
     }
+
     let mut up_ref = sub(view_up, [n[0] * dot(view_up, n), n[1] * dot(view_up, n), n[2] * dot(view_up, n)]);
     if dot(up_ref, up_ref) < 1e-6 {
         for wu in [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
@@ -657,6 +693,7 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
             if dot(up_ref, up_ref) >= 1e-6 { break; }
         }
     }
+
     let right = normalize(cross(up_ref, n));
     let up = normalize(cross(n, right));
     let c = [
@@ -666,10 +703,12 @@ pub fn Add_spray_at(path: String, center_position: [f32; 3], mut n: [f32; 3], RG
     ];
     let hw = (tex.width as f32 / spray_pixels_per_unit) * 0.5;
     let hh = (tex.height as f32 / spray_pixels_per_unit) * 0.5;
+
     let tl = [c[0] - right[0] * hw + up[0] * hh, c[1] - right[1] * hw + up[1] * hh, c[2] - right[2] * hw + up[2] * hh];
     let tr = [c[0] + right[0] * hw + up[0] * hh, c[1] + right[1] * hw + up[1] * hh, c[2] + right[2] * hw + up[2] * hh];
     let br = [c[0] + right[0] * hw - up[0] * hh, c[1] + right[1] * hw - up[1] * hh, c[2] + right[2] * hw - up[2] * hh];
     let bl = [c[0] - right[0] * hw - up[0] * hh, c[1] - right[1] * hw - up[1] * hh, c[2] - right[2] * hw - up[2] * hh];
+
     let empty_props = Arc::new(HashMap::new());
     let tri1 = render_triangle {
         vertices: [tl[0], tl[1], tl[2], tr[0], tr[1], tr[2], br[0], br[1], br[2]],
@@ -870,6 +909,7 @@ impl Dynamic_components {
     pub fn Set_G(&mut self, delta: i16) { self.RGBA_color[1] = (self.RGBA_color[1] as i16 + delta).clamp(0, 255) as u8; }
     pub fn Set_B(&mut self, delta: i16) { self.RGBA_color[2] = (self.RGBA_color[2] as i16 + delta).clamp(0, 255) as u8; }
     pub fn Set_A(&mut self, delta: i16) { self.RGBA_color[3] = (self.RGBA_color[3] as i16 + delta).clamp(0, 255) as u8; }
+
     pub fn Set_animation_speed(&mut self, delta: f32) {
         let cur = self.get_animation_speed();
         self.properties.insert("animation_speed".to_string(), (cur + delta).max(0.0).to_string());
@@ -977,27 +1017,32 @@ impl Dynamic_components {
         let Some(skel) = self.Get_skeleton() else { return (Vec::new(), Vec::new()); };
         let n = skel.bones.len();
         if n == 0 { return (Vec::new(), Vec::new()); }
+
         let trans_offsets = self.get_translation_offsets();
         let rot_offsets = self.get_rotation_offsets();
         let start_tick = self.get_animation_start_tick();
         let speed = self.get_animation_speed();
+
         let mut active: Vec<(String, bool)> = self.animations_in_play.iter().map(|n| (n.clone(), true)).collect();
         if active.is_empty() {
             if let Some(d) = self.properties.get("default_animation") {
                 active.push((d.clone(), false));
             }
         }
+
         let times: Vec<f32> = active.iter().map(|(name, is_once)| {
             skel.animations.get(name).map_or(0.0, |anim| {
                 let elapsed = current_tick.saturating_sub(start_tick) as f32 * tick_ms * speed;
                 if anim.duration <= 0.0 { 0.0 } else if *is_once { elapsed.min(anim.duration) } else { elapsed % anim.duration }
             })
         }).collect();
+
         let mut local = vec![gltf_parser::mat4_identity(); n];
         for i in 0..n {
             let bone = &skel.bones[i];
             let (mut sum_t, mut sum_s, mut wc) = ([0.0f32; 3], [0.0f32; 3], 0usize);
             let mut base_r = bone.rotation;
+
             for (k, (name, _)) in active.iter().enumerate() {
                 if let Some(tr) = skel.animations.get(name).and_then(|a| a.tracks.get(&i)) {
                     let t = gltf_parser::eval_translation(&tr.translation, times[k], bone.translation);
@@ -1009,6 +1054,7 @@ impl Dynamic_components {
                     wc += 1;
                 }
             }
+
             let (mut t, mut r, s) = if wc > 0 {
                 let f = wc as f32;
                 ([sum_t[0] / f, sum_t[1] / f, sum_t[2] / f], base_r, [sum_s[0] / f, sum_s[1] / f, sum_s[2] / f])
@@ -1019,6 +1065,7 @@ impl Dynamic_components {
             if let Some(off) = rot_offsets.get(&i) { r = gltf_parser::quat_mul(r, *off); }
             local[i] = gltf_parser::trs_to_matrix(t, r, s);
         }
+
         let parents: Vec<Option<usize>> = skel.bones.iter().map(|b| b.parent).collect();
         let mut world = vec![gltf_parser::mat4_identity(); n];
         let mut computed = vec![false; n];
@@ -1047,7 +1094,7 @@ impl Dynamic_components {
             Some([0.25 * s, (m[0][1] + m[1][0]) / s, (m[0][2] + m[2][0]) / s, (m[2][1] - m[1][2]) / s])
         } else if m[1][1] > m[2][2] {
             let s = (1.0 + m[1][1] - m[0][0] - m[2][2]).sqrt() * 2.0;
-            Some([(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[0][2] - m[2][0]) / s])
+            Some([(m[0][1] + m[1][0]) / s, 0.25 * s, (m[1][2] + m[2][1]) / s, (m[2][1] - m[1][2]) / s])
         } else {
             let s = (1.0 + m[2][2] - m[0][0] - m[1][1]).sqrt() * 2.0;
             Some([(m[0][2] + m[2][0]) / s, (m[1][2] + m[2][1]) / s, 0.25 * s, (m[1][0] - m[0][1]) / s])
@@ -1065,9 +1112,11 @@ fn object_is_animated(obj: &Dynamic_components) -> bool {
 pub fn Bake_dynamic_scene() {
     let mut queue = Draw_queue.lock().unwrap();
     let mut buf = Vec::new();
+
     for obj in queue.iter_mut() {
         let n_tris = obj.vertices.len() / 9;
         if n_tris == 0 { obj.baked = None; continue; }
+
         let tex = obj.properties.get("texture").and_then(|p| load_texture(p));
         let props = Arc::new(obj.properties.clone());
         let uvs = obj.get_uvs();
@@ -1075,6 +1124,7 @@ pub fn Bake_dynamic_scene() {
         let jw = obj.get_joint_weights();
         let alpha_test = props.get("alpha_test").and_then(|s| s.parse().ok()).unwrap_or(0u8);
         let has_skin = obj.Get_skeleton().is_some_and(|s| !s.bones.is_empty());
+
         let (mut mn, mut mx) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         for v in obj.vertices.chunks_exact(3) {
             for k in 0..3 {
@@ -1084,6 +1134,7 @@ pub fn Bake_dynamic_scene() {
         }
         let c = [(mn[0] + mx[0]) * 0.5, (mn[1] + mx[1]) * 0.5, (mn[2] + mx[2]) * 0.5];
         let r = 0.5 * ((mx[0] - mn[0]).powi(2) + (mx[1] - mn[1]).powi(2) + (mx[2] - mn[2]).powi(2)).sqrt();
+
         let offset = buf.len();
         for t in 0..n_tris {
             let ub = t * 6;
@@ -1093,6 +1144,7 @@ pub fn Bake_dynamic_scene() {
                 RGBA_color: obj.RGBA_color, alpha_test, properties: Arc::clone(&props), light_rgb: [255, 255, 255],
             });
         }
+
         obj.baked = Some(Baked_dynamic {
             uvs, joint_indices: ji, joint_weights: jw, base_vertices: obj.vertices.clone(),
             texture: tex, props, alpha_test, has_skin, sphere_center_local: c, sphere_radius: r,
@@ -1100,6 +1152,7 @@ pub fn Bake_dynamic_scene() {
         });
         obj.last_signature = 0;
     }
+
     *DYNAMIC_TRIS.lock().unwrap() = buf;
 }
 
@@ -1110,6 +1163,7 @@ pub fn compute_camera_basis() -> CameraBasis {
     let roll = cam.camera_roll.to_radians();
     let forward = direction_from_yaw_pitch(cam.camera_yaw, cam.camera_pitch);
     drop(cam);
+
     let right_base = [yaw.cos(), 0.0, -yaw.sin()];
     let up_base = cross(right_base, forward);
     let (right, up) = if roll.abs() > 1e-6 {
@@ -1149,6 +1203,7 @@ pub fn Collect_gpu_lights() -> (Vec<Gpu_light>, [f32; 3]) {
     let mut src = super::Static_light.lock().unwrap().clone();
     src.extend(super::Light_queue.lock().unwrap().iter().cloned());
     let ambient = super::Camera.lock().unwrap().ambient_light;
+
     let lights = src.iter().map(|l| {
         let dir = direction_from_yaw_pitch(l.light_yaw, l.light_pitch);
         let is_spot = l.light_cone_angle > 0.0 && l.light_cone_angle < 360.0;
@@ -1159,6 +1214,7 @@ pub fn Collect_gpu_lights() -> (Vec<Gpu_light>, [f32; 3]) {
             dir_flags: [dir[0], dir[1], dir[2], if is_spot { 1.0 } else { 0.0 }],
         }
     }).collect();
+
     (lights, [ambient[0] as f32 / 255.0, ambient[1] as f32 / 255.0, ambient[2] as f32 / 255.0])
 }
 
@@ -1174,6 +1230,7 @@ fn compute_signature(obj: &Dynamic_components) -> u64 {
 
 fn transform_object_into_buffer(obj: &Dynamic_components, buf: &mut [render_triangle], tick: u128, tick_ms: f32) {
     let Some(baked) = &obj.baked else { return; };
+
     let skin_mats = if baked.has_skin {
         obj.Get_skeleton().filter(|s| !s.bones.is_empty()).map(|s| {
             let (_, world) = obj.compute_pose_at(tick, tick_ms);
@@ -1182,9 +1239,11 @@ fn transform_object_into_buffer(obj: &Dynamic_components, buf: &mut [render_tria
     } else {
         None
     };
+
     let has_rot = obj.pitch != 0.0 || obj.yaw != 0.0 || obj.roll != 0.0;
     let rot_mat = has_rot.then(|| rotation_matrix(obj.pitch, obj.yaw, obj.roll));
     let range = baked.buffer_offset..baked.buffer_offset + baked.tri_count;
+
     for (local_t, tri) in buf[range].iter_mut().enumerate() {
         let base = local_t * 9;
         for v in 0..3 {
@@ -1218,11 +1277,13 @@ pub fn update_dynamic_visible(basis: &CameraBasis, near: f32, tan_h: f32, tan_v:
     let tick = tick_system::Get_current_tick();
     let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
     let mut ranges = Vec::with_capacity(queue.len());
+
     for obj in queue.iter_mut() {
         obj.update_animations(tick, tick_ms);
         let Some(baked) = &obj.baked else { continue; };
         let wc = [baked.sphere_center_local[0] + obj.x, baked.sphere_center_local[1] + obj.y, baked.sphere_center_local[2] + obj.z];
         if !sphere_in_frustum(to_view_space(wc, basis), baked.sphere_radius, near, tan_h, tan_v) { continue; }
+
         let (start, end) = (baked.buffer_offset, baked.buffer_offset + baked.tri_count);
         let sig = compute_signature(obj);
         if object_is_animated(obj) || sig != obj.last_signature {
@@ -1232,6 +1293,7 @@ pub fn update_dynamic_visible(basis: &CameraBasis, near: f32, tan_h: f32, tan_v:
         }
         ranges.push((start, end));
     }
+
     ranges
 }
 
@@ -1256,6 +1318,7 @@ pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3]
     let tick_ms = Engine_settings.lock().unwrap().tick_speed.max(1) as f32 / 1000.0;
     let mut best_t = f32::INFINITY;
     let mut best_hit = None;
+
     for obj in queue.iter_mut() {
         obj.update_animations(tick, tick_ms);
         let (wc, radius, offset, count) = {
@@ -1269,12 +1332,14 @@ pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3]
         };
         let Some(hit_t) = ray_sphere_t(origin, dir, wc, radius) else { continue; };
         if hit_t >= best_t { continue; }
+
         let sig = compute_signature(obj);
         if object_is_animated(obj) || sig != obj.last_signature {
             transform_object_into_buffer(obj, &mut buf, tick, tick_ms);
             obj.last_signature = sig;
             if let Some(bm) = obj.baked.as_mut() { bm.last_rgba = obj.RGBA_color; }
         }
+
         for tri in &buf[offset..offset + count] {
             let p0 = [tri.vertices[0], tri.vertices[1], tri.vertices[2]];
             let p1 = [tri.vertices[3], tri.vertices[4], tri.vertices[5]];
@@ -1297,6 +1362,7 @@ pub fn Raycast_dynamic(origin: [f32; 3], dir: [f32; 3]) -> Option<(f32, [f32; 3]
             }
         }
     }
+
     best_hit.map(|(p, n)| (best_t, p, n))
 }
 
@@ -1332,10 +1398,12 @@ impl<'a> VoxelLightCache<'a> {
             (p[2] / LIGHT_VOXEL_SIZE).floor() as i32,
         ];
         if let Some(&r) = self.entries.get(&key) { return r; }
+
         let min = [key[0] as f32 * LIGHT_VOXEL_SIZE, key[1] as f32 * LIGHT_VOXEL_SIZE, key[2] as f32 * LIGHT_VOXEL_SIZE];
         let max = [min[0] + LIGHT_VOXEL_SIZE, min[1] + LIGHT_VOXEL_SIZE, min[2] + LIGHT_VOXEL_SIZE];
         let start = self.indices.len() as i32;
         let mut count = 0i32;
+
         for (i, l) in self.lights.iter().enumerate() {
             let r2 = self.radii_sq[i];
             if r2 <= 0.0 { continue; }
@@ -1346,6 +1414,7 @@ impl<'a> VoxelLightCache<'a> {
             let dz = if lp[2] < min[2] { min[2] - lp[2] } else if lp[2] > max[2] { lp[2] - max[2] } else { 0.0 };
             if dx * dx + dy * dy + dz * dz <= r2 { self.indices.push(i as i32); count += 1; }
         }
+
         let range = [start, count];
         self.entries.insert(key, range);
         range
@@ -1359,6 +1428,7 @@ fn compile_shader(src: &str, shader_type: GLenum) -> Result<GLuint, String> {
         let c_str = std::ffi::CString::new(src.as_bytes()).map_err(|_| "NUL in shader".to_string())?;
         gl::ShaderSource(shader, 1, &c_str.as_ptr(), std::ptr::null());
         gl::CompileShader(shader);
+
         let mut status = 0;
         gl::GetShaderiv(shader, gl::COMPILE_STATUS, &mut status);
         if status == 0 {
@@ -1381,6 +1451,7 @@ fn link_program(vertex_src: &str, fragment_src: &str) -> Result<GLuint, String> 
         gl::AttachShader(program, vs);
         gl::AttachShader(program, fs);
         gl::LinkProgram(program);
+
         let mut status = 0;
         gl::GetProgramiv(program, gl::LINK_STATUS, &mut status);
         gl::DeleteShader(vs);
@@ -1433,9 +1504,11 @@ fn push_visible_triangle(tri: &render_triangle, basis: &CameraBasis, near: f32, 
     let p2 = [tri.vertices[6], tri.vertices[7], tri.vertices[8]];
     let (v0, v1, v2) = (to_view_space(p0, basis), to_view_space(p1, basis), to_view_space(p2, basis));
     if tri_outside_frustum(v0, v1, v2, near, tan_h, tan_v) { return; }
+
     let center = [(p0[0] + p1[0] + p2[0]) / 3.0, (p0[1] + p1[1] + p2[1]) / 3.0, (p0[2] + p1[2] + p2[2]) / 3.0];
     let normal = normalize(cross(sub(p1, p0), sub(p2, p0)));
     let normal = if dot(normal, normal) > 0.0 { normal } else { [0.0, 1.0, 0.0] };
+
     out.push(GlTriangle {
         pos: [v0, v1, v2],
         uv: [[tri.uvs[0], tri.uvs[1]], [tri.uvs[2], tri.uvs[3]], [tri.uvs[4], tri.uvs[5]]],
@@ -1454,14 +1527,17 @@ fn push_particle_planes(basis: &CameraBasis, near: f32, tan_h: f32, tan_v: f32, 
     for (particle, world_pos, _, elapsed_ticks) in particles.iter() {
         let vc = to_view_space(*world_pos, basis);
         if !vc[0].is_finite() || !vc[1].is_finite() || !vc[2].is_finite() || -vc[2] <= near { continue; }
+
         let fade = if particle.ticks > 0 { (1.0 - (*elapsed_ticks as f32 / particle.ticks as f32)).clamp(0.0, 1.0) } else { 1.0 };
         let alpha = (particle.RGBA_color[3] as f32 / 255.0) * fade;
         if alpha <= 0.0 { continue; }
+
         let v = particle.vertices;
         let q = [[vc[0] + v[0], vc[1] + v[1], vc[2]], [vc[0] + v[2], vc[1] + v[3], vc[2]], [vc[0] + v[4], vc[1] + v[5], vc[2]], [vc[0] + v[6], vc[1] + v[7], vc[2]]];
         let tex = (!particle.texture_path.is_empty()).then(|| load_texture(&particle.texture_path)).flatten();
         let color = [particle.RGBA_color[0] as f32 / 255.0, particle.RGBA_color[1] as f32 / 255.0, particle.RGBA_color[2] as f32 / 255.0, alpha];
         let range = cache.get_range(*world_pos);
+
         for (pos, uv) in [([q[0], q[1], q[2]], [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]]), ([q[0], q[2], q[3]], [[0.0, 1.0], [1.0, 0.0], [0.0, 0.0]])] {
             if !tri_outside_frustum(pos[0], pos[1], pos[2], near, tan_h, tan_v) {
                 out.push(GlTriangle { pos, uv, color, world_pos: [*world_pos; 3], normal: [0.0, 0.0, 1.0], alpha_test: 0.0, voxel_range: range, texture: tex.clone(), depth_key: -vc[2] });
@@ -1475,6 +1551,7 @@ fn collect_bsp_visible(node: &BspNode, basis: &CameraBasis, near: f32, tan_h: f3
     let wc = [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5, (b.min[2] + b.max[2]) * 0.5];
     let r = 0.5 * ((b.max[0] - b.min[0]).powi(2) + (b.max[1] - b.min[1]).powi(2) + (b.max[2] - b.min[2]).powi(2)).sqrt();
     if !sphere_in_frustum(to_view_space(wc, basis), r, near, tan_h, tan_v) { return; }
+
     match node {
         BspNode::Leaf { triangles, .. } => triangles.iter().for_each(|t| push_visible_triangle(t, basis, near, tan_h, tan_v, cache, out)),
         BspNode::Internal { coplanar, front, back, .. } => {
@@ -1507,8 +1584,69 @@ fn draw_batch(verts: &[GlVertex], vao: GLuint, vbo: GLuint, tex_id: Option<GLuin
     }
 }
 
+pub fn Clear_cached_frame() {
+    let mut st = GL_STATE.lock().unwrap();
+    st.cache_valid = false;
+}
+
+pub fn Restore_cached_frame(width: usize, height: usize) -> bool {
+    let st = GL_STATE.lock().unwrap();
+    if !st.cache_valid || st.cache_fbo == 0 || width == 0 || height == 0 {
+        return false;
+    }
+    unsafe {
+        gl::BindFramebuffer(gl::READ_FRAMEBUFFER, st.cache_fbo);
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, 0);
+        gl::Disable(gl::SCISSOR_TEST);
+        gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+        gl::BlitFramebuffer(
+            0, 0, st.cache_w as i32, st.cache_h as i32,
+            0, 0, width as i32, height as i32,
+            gl::COLOR_BUFFER_BIT, gl::NEAREST,
+        );
+        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+    }
+    true
+}
+
+fn Save_cached_frame(width: usize, height: usize) {
+    let mut st = GL_STATE.lock().unwrap();
+    unsafe {
+        if st.cache_tex == 0 {
+            gl::GenTextures(1, &mut st.cache_tex);
+            gl::GenFramebuffers(1, &mut st.cache_fbo);
+        }
+        if st.cache_w != width || st.cache_h != height {
+            gl::BindTexture(gl::TEXTURE_2D, st.cache_tex);
+            gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, width as i32, height as i32, 0, gl::RGBA, gl::UNSIGNED_BYTE, std::ptr::null());
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
+            gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
+            gl::BindFramebuffer(gl::FRAMEBUFFER, st.cache_fbo);
+            gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, st.cache_tex, 0);
+            st.cache_w = width;
+            st.cache_h = height;
+        }
+
+        gl::BindFramebuffer(gl::READ_FRAMEBUFFER, 0);
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, st.cache_fbo);
+        if gl::CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER) == gl::FRAMEBUFFER_COMPLETE {
+            gl::BlitFramebuffer(
+                0, 0, width as i32, height as i32,
+                0, 0, width as i32, height as i32,
+                gl::COLOR_BUFFER_BIT, gl::NEAREST,
+            );
+            st.cache_valid = true;
+        } else {
+            st.cache_valid = false;
+        }
+        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+        gl::BindTexture(gl::TEXTURE_2D, 0);
+    }
+}
+
 pub fn Render_frame() {
     super::window::Make_gl_current();
+
     {
         let mut particles = super::Particles.lock().unwrap();
         particles.retain_mut(|(particle, world_pos, vectors, elapsed_ticks)| {
@@ -1524,17 +1662,16 @@ pub fn Render_frame() {
             particle.ticks == 0 || *elapsed_ticks < particle.ticks
         });
     }
+
     let basis = compute_camera_basis();
-    let (width, height) = {
-        let s = Screen.lock().unwrap();
-        if s.is_empty() { return; }
-        (s[0].len(), s.len())
-    };
+    let (width, height) = super::window::Drawable_size();
     if width == 0 || height == 0 { return; }
+
     let fov_v_rad = (Camera.lock().unwrap().camera_fov as f32).to_radians();
     let focal = (height as f32 * 0.5) / (fov_v_rad * 0.5).tan();
     if !focal.is_finite() || focal <= 0.0 { return; }
     let (tan_h, tan_v) = ((width as f32 * 0.5) / focal, (height as f32 * 0.5) / focal);
+
     let (near_plane, cull_backfaces) = {
         let s = Engine_settings.lock().unwrap();
         (s.near_plane, s.cull_backfaces)
@@ -1544,16 +1681,18 @@ pub fn Render_frame() {
     let (lights, ambient) = Collect_gpu_lights();
     let mut cache = VoxelLightCache::new(&lights);
     let dyn_ranges = update_dynamic_visible(&basis, near_plane, tan_h, tan_v);
+
     let mut all_tris = Vec::new();
     {
         let dyn_buf = DYNAMIC_TRIS.lock().unwrap();
         let bsp_guard = BSP_ROOT.lock().unwrap();
-        let Some(root) = bsp_guard.as_ref() else { return; };
         let sprays_guard = SPRAYS.lock().unwrap();
         for &(start, end) in &dyn_ranges {
             for t in &dyn_buf[start..end] { push_visible_triangle(t, &basis, near_plane, tan_h, tan_v, &mut cache, &mut all_tris); }
         }
-        collect_bsp_visible(root, &basis, near_plane, tan_h, tan_v, &mut cache, &mut all_tris);
+        if let Some(root) = bsp_guard.as_ref() {
+            collect_bsp_visible(root, &basis, near_plane, tan_h, tan_v, &mut cache, &mut all_tris);
+        }
         for sp in sprays_guard.iter() {
             for t in &sp.surface { push_visible_triangle(t, &basis, near_plane, tan_h, tan_v, &mut cache, &mut all_tris); }
         }
@@ -1569,7 +1708,7 @@ pub fn Render_frame() {
     let color_data = if color_data.is_empty() { vec![[0.0; 4]] } else { color_data };
     let dir_data = if dir_data.is_empty() { vec![[0.0; 4]] } else { dir_data };
 
-    let (vao, vbo, program, fbo) = {
+    let (vao, vbo, program) = {
         let mut st = GL_STATE.lock().unwrap();
         if !st.initialized {
             unsafe {
@@ -1588,30 +1727,6 @@ pub fn Render_frame() {
             }
             st.initialized = true;
         }
-        if st.fbo == 0 || st.fbo_w != width || st.fbo_h != height {
-            unsafe {
-                if st.fbo != 0 {
-                    gl::DeleteFramebuffers(1, &st.fbo);
-                    gl::DeleteTextures(1, &st.fbo_color);
-                    gl::DeleteRenderbuffers(1, &st.fbo_depth);
-                }
-                gl::GenFramebuffers(1, &mut st.fbo);
-                gl::BindFramebuffer(gl::FRAMEBUFFER, st.fbo);
-                gl::GenTextures(1, &mut st.fbo_color);
-                gl::BindTexture(gl::TEXTURE_2D, st.fbo_color);
-                gl::TexImage2D(gl::TEXTURE_2D, 0, gl::RGBA8 as i32, width as i32, height as i32, 0, gl::RGBA, gl::UNSIGNED_BYTE, std::ptr::null());
-                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::NEAREST as i32);
-                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::NEAREST as i32);
-                gl::FramebufferTexture2D(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, gl::TEXTURE_2D, st.fbo_color, 0);
-                gl::GenRenderbuffers(1, &mut st.fbo_depth);
-                gl::BindRenderbuffer(gl::RENDERBUFFER, st.fbo_depth);
-                gl::RenderbufferStorage(gl::RENDERBUFFER, gl::DEPTH_COMPONENT32F, width as i32, height as i32);
-                gl::FramebufferRenderbuffer(gl::FRAMEBUFFER, gl::DEPTH_ATTACHMENT, gl::RENDERBUFFER, st.fbo_depth);
-                gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
-                st.fbo_w = width;
-                st.fbo_h = height;
-            }
-        }
         if st.needs_shader_compile {
             if let Ok(prog) = link_program(&st.vertex_src, &st.fragment_src) {
                 unsafe { if st.program != 0 { gl::DeleteProgram(st.program); } }
@@ -1619,7 +1734,7 @@ pub fn Render_frame() {
                 st.needs_shader_compile = false;
             }
         }
-        (st.vao, st.vbo, st.program, st.fbo)
+        (st.vao, st.vbo, st.program)
     };
     if program == 0 { return; }
 
@@ -1659,7 +1774,7 @@ pub fn Render_frame() {
 
     let empty_color = Empty_pixel.lock().unwrap().color;
     unsafe {
-        gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
+        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
         gl::Viewport(0, 0, width as i32, height as i32);
         gl::Disable(gl::SCISSOR_TEST);
         gl::Disable(gl::STENCIL_TEST);
@@ -1710,19 +1825,6 @@ pub fn Render_frame() {
     }
 
     unsafe {
-        let mut pixels = vec![0u8; width * height * 4];
-        gl::PixelStorei(gl::PACK_ALIGNMENT, 1);
-        gl::ReadPixels(0, 0, width as i32, height as i32, gl::RGBA, gl::UNSIGNED_BYTE, pixels.as_mut_ptr() as *mut _);
-        {
-            let mut screen = Screen.lock().unwrap();
-            for y in 0..height {
-                let src_row = (height - 1 - y) * width * 4;
-                for x in 0..width {
-                    let s = src_row + x * 4;
-                    screen[y][x].color = [pixels[s], pixels[s + 1], pixels[s + 2]];
-                }
-            }
-        }
         for unit in [1, 2, 3, 4] { gl::ActiveTexture(gl::TEXTURE0 + unit); gl::BindTexture(gl::TEXTURE_BUFFER, 0); }
         gl::ActiveTexture(gl::TEXTURE0);
         gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
@@ -1741,4 +1843,7 @@ pub fn Render_frame() {
         gl::DeleteTextures(4, [pos_tex, color_tex, dir_tex, idx_tex].as_ptr());
         gl::DeleteBuffers(4, [pos_buf, color_buf, dir_buf, idx_buf].as_ptr());
     }
+
+    Save_cached_frame(width, height);
+    FRAME_RENDERED.store(true, Ordering::Relaxed);
 }

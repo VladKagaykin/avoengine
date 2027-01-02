@@ -15,7 +15,7 @@ pub struct SdlState {
     pub _video: sdl2::VideoSubsystem,
     pub event_pump: sdl2::EventPump,
     pub canvas: Canvas<Window>,
-    pub texture: Texture,
+    pub texture: Option<Texture>,
     pub gl_ctx: Option<GLContext>,
     pub mouse: sdl2::mouse::MouseUtil,
     pub is_captured: bool,
@@ -66,8 +66,13 @@ pub fn Create_window() {
     let sdl = sdl2::init().expect("SDL init failed");
     let video = sdl.video().expect("SDL video subsystem init failed");
     let mouse = sdl.mouse();
-
     let use_opengl = super::render::USE_OPENGL.load(Ordering::Relaxed);
+
+    if use_opengl {
+        let gl_attr = video.gl_attr();
+        gl_attr.set_double_buffer(true);
+        gl_attr.set_depth_size(24);
+    }
 
     let mut wb = video.window(&name, width, height);
     wb.position_centered().resizable();
@@ -88,14 +93,21 @@ pub fn Create_window() {
         None
     };
 
-    let canvas = window.into_canvas().build().expect("failed to create canvas");
+    let canvas = if use_opengl {
+        window.into_canvas().accelerated().build().expect("failed to create canvas")
+    } else {
+        window.into_canvas().build().expect("failed to create canvas")
+    };
 
-    let texture_creator: &'static TextureCreator<WindowContext> =
-        Box::leak(Box::new(canvas.texture_creator()));
-
-    let texture = texture_creator
-        .create_texture_streaming(PixelFormatEnum::RGB888, width, height)
-        .expect("failed to create texture");
+    let texture = if use_opengl {
+        None
+    } else {
+        let texture_creator: &'static TextureCreator<WindowContext> =
+            Box::leak(Box::new(canvas.texture_creator()));
+        Some(texture_creator
+            .create_texture_streaming(PixelFormatEnum::RGB888, width, height)
+            .expect("failed to create texture"))
+    };
 
     let event_pump = sdl.event_pump().expect("failed to create event pump");
 
@@ -111,6 +123,7 @@ pub fn Create_window() {
             is_captured: false,
         });
     });
+
     println!("[Window]Window created (opengl={})", use_opengl);
 }
 
@@ -129,6 +142,15 @@ pub fn Make_gl_current() {
             eprintln!("[Window] gl_make_current FAILED: {}", e);
         }
     });
+}
+
+pub fn Drawable_size() -> (usize, usize) {
+    SDL.with(|c| {
+        let guard = c.borrow();
+        let state = guard.as_ref().expect("window not created");
+        let (w, h) = state.canvas.window().drawable_size();
+        (w as usize, h as usize)
+    })
 }
 
 pub fn With_canvas_and_pump<F, R>(f: F) -> R
@@ -181,29 +203,61 @@ pub fn Convert_frame() -> (Vec<u32>, usize, usize) {
 }
 
 pub fn Update_frame() -> Vec<String> {
-    let (buf, w, h) = Convert_frame();
     let mut actions = Vec::new();
 
     SDL.with(|c| {
         let mut guard = c.borrow_mut();
         let state = guard.as_mut().expect("window not created");
 
+        drain_into_delta(&mut state.event_pump, state.is_captured);
+
+        if state.gl_ctx.is_some() {
+            if !super::render::FRAME_RENDERED.swap(false, Ordering::Relaxed) {
+                let (w, h) = state.canvas.window().drawable_size();
+                let gl_ctx = state.gl_ctx.as_ref().unwrap();
+                let _ = state.canvas.window().gl_make_current(gl_ctx);
+
+                if !super::render::Restore_cached_frame(w as usize, h as usize) {
+                    let empty_color = super::Empty_pixel.lock().unwrap().color;
+                    unsafe {
+                        gl::BindFramebuffer(gl::FRAMEBUFFER, 0);
+                        gl::Viewport(0, 0, w as i32, h as i32);
+                        gl::Disable(gl::SCISSOR_TEST);
+                        gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+                        gl::DepthMask(gl::TRUE);
+                        gl::ClearColor(empty_color[0] as f32 / 255.0, empty_color[1] as f32 / 255.0, empty_color[2] as f32 / 255.0, 1.0);
+                        gl::ClearDepth(1.0);
+                        gl::Clear(gl::COLOR_BUFFER_BIT | gl::DEPTH_BUFFER_BIT);
+                    }
+                }
+            }
+
+            GUI_EVENTS.with(|q| {
+                let mut q = q.borrow_mut();
+                let events = std::mem::take(&mut *q);
+                let SdlState { canvas, .. } = &mut *state;
+                actions = super::gui::Update_gui(canvas, &events);
+            });
+
+            state.canvas.present();
+            return;
+        }
+
+        let (buf, w, h) = Convert_frame();
         let buf_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 4)
         };
-
         state
             .texture
+            .as_mut()
+            .expect("software texture not created")
             .update(None, buf_bytes, w * 4)
             .expect("texture update failed");
-
         state.canvas.clear();
         state
             .canvas
-            .copy(&state.texture, None, None)
+            .copy(state.texture.as_ref().expect("software texture not created"), None, None)
             .expect("canvas copy failed");
-
-        drain_into_delta(&mut state.event_pump, state.is_captured);
 
         GUI_EVENTS.with(|q| {
             let mut q = q.borrow_mut();
@@ -249,7 +303,6 @@ pub fn Get_pressed_keys() -> Vec<i32> {
         if mouse.x2() {
             keys.push(-5);
         }
-
         keys
     })
 }
@@ -297,7 +350,6 @@ pub fn Get_mouse() -> Vec<i32> {
         if m.x2() { buttons |= 16; }
 
         let (dx, dy) = if state.is_captured { (xrel, yrel) } else { (0, 0) };
-
         vec![m.x(), m.y(), dx, dy, buttons, wheel]
     })
 }
